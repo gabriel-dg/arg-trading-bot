@@ -110,13 +110,15 @@ def guard_request(request, controller, day, *, now=None, quote_now=None, end=Non
 
     Mutations only inside the admitted session, and a POST only while its quote is
     still within the age limit, judged on the same exchange clock as the quote.
+    A login (v2 /token, new API /auth/token) is never an order mutation.
     """
     from datetime import time
 
+    from argbot.brokers.iol.budget import LOGIN_PATHS
     from argbot.execution import QUOTE_EXPIRED, ExecutionBlocked, instant
     from argbot.strategy.candidate import ART
 
-    if request.method in {"GET", "HEAD", "OPTIONS"} or request.url.path == "/token":
+    if request.method in {"GET", "HEAD", "OPTIONS"} or request.url.path in LOGIN_PATHS:
         return
     current = (now or datetime.now(timezone.utc)).astimezone(ART)
     if current.date() != day or not time(10, 30) <= current.time() < (end or time(17)):
