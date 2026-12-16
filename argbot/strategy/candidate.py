@@ -52,6 +52,9 @@ MAX_BROKER_REJECTIONS_PER_WINDOW = 2
 # BUY_CANCEL_BEFORE_END before the end every unfilled BUY is cancelled, so the next rounds
 # confirm it before the stop. Stop sales keep working until the end.
 SESSION_ENDS = ('17:00', '18:00')
+# One whole broker API per session: v2 (the default, also when the key is absent) or
+# the experimental new API, iolapi.
+BROKER_APIS = ('v2', 'iolapi')
 BUY_CANCEL_BEFORE_END = timedelta(minutes=15)
 LATE_START_BEFORE_CUTOFF = timedelta(minutes=5)
 
@@ -199,6 +202,16 @@ def validate_config(config):
     for key, value in (('quote_timeout_seconds',5),('opportunity_scan_seconds',20)):
         if key in config and (type(config[key]) is not int or config[key]!=value):
             raise ValueError('Unsupported bounded IO policy: '+key)
+    if config.get('broker_api', 'v2') not in BROKER_APIS:
+        raise ValueError('Unsupported broker API')
+    # The new API has no trade count. With this option its volume.shares (shares, not
+    # trades) stands in for it in the entry liquidity rule. Absent means off: no count,
+    # so that rule admits no entry. Only valid on the new API.
+    shares = config.get('count_trades_from_shares', False)
+    if type(shares) is not bool:
+        raise ValueError('Unsupported trade count source')
+    if shares and config.get('broker_api', 'v2') != 'iolapi':
+        raise ValueError('Trade count from volume.shares needs the new API')
     end = config.get('session_end')
     if end is not None and end not in SESSION_ENDS:
         raise ValueError('Unsupported session end')
