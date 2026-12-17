@@ -52,6 +52,9 @@ MAX_BROKER_REJECTIONS_PER_WINDOW = 2
 # BUY_CANCEL_BEFORE_END before the end every unfilled BUY is cancelled, so the next rounds
 # confirm it before the stop. Stop sales keep working until the end.
 SESSION_ENDS = ('17:00', '18:00')
+# One whole broker API per session: v2 (the default, also when the key is absent) or
+# the experimental new API, iolapi.
+BROKER_APIS = ('v2', 'iolapi')
 BUY_CANCEL_BEFORE_END = timedelta(minutes=15)
 LATE_START_BEFORE_CUTOFF = timedelta(minutes=5)
 
@@ -77,6 +80,17 @@ def late_start_limit(config):
 
 def config_hash(config):
     return hashlib.sha256(json.dumps(config, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def config_hashes(config):
+    """The hashes a state may hold for this configuration, whatever its broker_api.
+
+    broker_api is the only key the state check ignores, so a state can move between
+    APIs (`argbot live` allows that only between sessions, with nothing at the broker).
+    config_hash itself is unchanged, so released states keep their hash. Every other
+    key, count_trades_from_shares included, still counts."""
+    rest = {k: v for k, v in config.items() if k != 'broker_api'}
+    return {config_hash(rest)} | {config_hash(dict(rest, broker_api=api)) for api in BROKER_APIS}
 
 
 def sector_full(config, symbol, occupied):
@@ -199,6 +213,16 @@ def validate_config(config):
     for key, value in (('quote_timeout_seconds',5),('opportunity_scan_seconds',20)):
         if key in config and (type(config[key]) is not int or config[key]!=value):
             raise ValueError('Unsupported bounded IO policy: '+key)
+    if config.get('broker_api', 'v2') not in BROKER_APIS:
+        raise ValueError('Unsupported broker API')
+    # The new API has no trade count. With this option its volume.shares (shares, not
+    # trades) stands in for it in the entry liquidity rule. Absent means off: no count,
+    # so that rule admits no entry. Only valid on the new API.
+    shares = config.get('count_trades_from_shares', False)
+    if type(shares) is not bool:
+        raise ValueError('Unsupported trade count source')
+    if shares and config.get('broker_api', 'v2') != 'iolapi':
+        raise ValueError('Trade count from volume.shares needs the new API')
     end = config.get('session_end')
     if end is not None and end not in SESSION_ENDS:
         raise ValueError('Unsupported session end')
@@ -272,7 +296,8 @@ class MechanicalRules(RuleEngine):
 
 
 class Candidate:
-    def __init__(self, controller, market, config, *, clock, monotonic=None, quote_sleep=None, exchange=None):
+    def __init__(self, controller, market, config, *, clock, monotonic=None, quote_sleep=None, exchange=None,
+                 broker_api=None):
         validate_config(config)
         from argbot.lock import account_key
         if controller.lease.key != account_key(config['account_id']):
@@ -291,10 +316,17 @@ class Candidate:
             'risk_paused':False, 'incidents':[], 'exclusions':{}, 'last_cycle':None,
             'equity':str(money(controller.state['cash']) + sum(money(p['cost']) for p in controller.state['positions'].values()) + sum(money(o['hold']) for o in controller.state['orders'].values()))}
         provenance = controller.state.get('provenance') or {}
-        if provenance.get('config_hash') and provenance['config_hash'] != config_hash(config):
+        if provenance.get('config_hash') and provenance['config_hash'] not in config_hashes(config):
             raise ValueError('Migration configuration changed; prepare a reviewed migration')
-        if self.runtime['config_hash'] != config_hash(config):
+        if self.runtime['config_hash'] not in config_hashes(config):
             raise ValueError('Configuration changed; explicit migration required')
+        # A live session records the API it uses (absent means v2). A different API
+        # than the state's needs the switch `argbot live` checks and records before
+        # the session; a new state has no API yet.
+        if broker_api is not None:
+            if controller.state.get('strategy') and self.runtime.get('broker_api', 'v2') != broker_api:
+                raise ValueError('broker_api changed without a recorded switch')
+            self.runtime['broker_api'] = broker_api
         self.session = None
         self.rules = None
         self.rows = {}

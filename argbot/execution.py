@@ -336,7 +336,7 @@ class ExecutionController:
         if self._poisoned:
             raise ExecutionBlocked("Persistence failed; reopen and reconcile before continuing")
 
-    def _commit(self, state):
+    def _commit(self, state, *, note=None):
         self._check()
         state["revision"] = self._state["revision"] + 1
         changes = []
@@ -352,6 +352,8 @@ class ExecutionController:
                                 "orders": changes, "paused": state["paused"],
                                 "cash": state["cash"],
                                 "reconciliation": state["last_reconciliation"]})
+        if note is not None:  # only events that carry a note have the key
+            state["events"][-1]["note"] = deepcopy(note)
         try:
             self._write(self.path, state)
         except BaseException as exc:
@@ -391,10 +393,11 @@ class ExecutionController:
         state["paused"] = paused
         self._commit(state)
 
-    def strategy_checkpoint(self, runtime, positions):
+    def strategy_checkpoint(self, runtime, positions, *, note=None):
         """Persist strategy metadata with the SAME atomic ledger, never a second file.
 
         This interface cannot edit quantities, costs, cash, orders or reservations.
+        `note`, when given, is added to this commit's audit event.
         """
         state = self.state
         if set(positions) - set(state['positions']):
@@ -402,7 +405,7 @@ class ExecutionController:
         state['strategy'] = deepcopy(runtime)
         for symbol, metadata in positions.items():
             state['positions'][symbol]['swing'] = deepcopy(metadata)
-        self._commit(state)
+        self._commit(state, note=note)
 
     def reconcile(self) -> bool:
         """A failed read is never recorded as a successful daily sync.

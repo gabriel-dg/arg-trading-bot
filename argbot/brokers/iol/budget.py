@@ -4,6 +4,7 @@ Use two BudgetTransport wrappers sharing one counter when auth and IOLClient
 have separate httpx clients. Every transport attempt is charged BEFORE send.
 """
 import httpx
+import json
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs
@@ -12,6 +13,47 @@ from argbot.execution import ExecutionBlocked, RequestNotSent
 
 # Password logins per session, failed attempts included: each is charged before it is sent.
 PASSWORD_GRANT_LIMIT = 6
+# v2 logs in at /token with a form; the new API (iolapi) at /auth/token with JSON.
+LOGIN_PATHS = frozenset({'/token', '/auth/token'})
+# The new API needs a quote read and a book read where v2 answered one Cotizacion.
+IOLAPI_REQUEST_FACTOR = 2
+
+
+def session_limits(cfg):
+    """(total, reserve): the configured v2-sized budget, scaled for the session's API."""
+    factor = IOLAPI_REQUEST_FACTOR if cfg.get('broker_api','v2') == 'iolapi' else 1
+    return cfg['http_session_budget']*factor, cfg['http_management_reserve']*factor
+
+
+def grant_type(request):
+    """The grant of a login request. An unreadable login body counts as a password login."""
+    text = request.content.decode('utf-8','replace')
+    if request.url.path == '/auth/token':
+        try:
+            value = json.loads(text).get('grant_type')
+        except (ValueError, AttributeError):
+            return 'password'
+        return value if isinstance(value, str) else 'password'
+    return parse_qs(text).get('grant_type',['password'])[0]
+
+
+def market_read(path):
+    """(market data, symbol, history) for a request path of either API."""
+    if '/Cotizacion' in path:
+        symbol = path.split('/Titulos/',1)[1].split('/',1)[0] if '/Titulos/' in path else None
+        return True, symbol, 'seriehistorica' in path
+    for prefix in ('/broker/market-data/', '/broker/assets/'):
+        if path.startswith(prefix):
+            parts = path[len(prefix):].split('/')
+            return True, parts[0] or None, parts[1:] == ['bars']
+    return False, None, False
+
+
+def quote_read(request):
+    """Quote and book reads; histories and asset data keep the client timeout."""
+    path = request.url.path
+    market, _, history = market_read(path)
+    return request.method == 'GET' and market and not history and not path.startswith('/broker/assets/')
 
 
 class SessionBudget:
@@ -35,9 +77,8 @@ class SessionBudget:
 
     def charge(self,request):
         path=request.url.path
-        market_data='/Cotizacion' in path
-        symbol=path.split('/Titulos/',1)[1].split('/',1)[0] if '/Titulos/' in path else None
-        management=not market_data or (symbol in self.priority and 'seriehistorica' not in path)
+        market_data,symbol,history=market_read(path)
+        management=not market_data or (symbol in self.priority and not history)
         state=self.controller.state
         counter=state['http_budget']
         if counter.get('retry_after') and self.now() < datetime.fromisoformat(counter['retry_after']):
@@ -47,9 +88,8 @@ class SessionBudget:
         ceiling=self.total if management else self.total-self.reserve
         if counter['used'] >= ceiling:
             raise ExecutionBlocked('HTTP management reserve reached' if not management else 'HTTP budget exhausted')
-        if path == '/token':
-            grant=parse_qs(request.content.decode('utf-8')).get('grant_type',['password'])[0]
-            if grant != 'refresh_token':
+        if path in LOGIN_PATHS:
+            if grant_type(request) != 'refresh_token':
                 if counter.get('password_grants',0) >= PASSWORD_GRANT_LIMIT:
                     raise ExecutionBlocked('Session login limit reached')
                 counter['password_grants']=counter.get('password_grants',0)+1
@@ -90,11 +130,10 @@ class BudgetTransport(httpx.BaseTransport):
             # Reads and logins keep their errors. An order mutation refused here never
             # reached the network, so the controller may release it instead of
             # recording an unknown outcome.
-            if request.method in {'GET','HEAD','OPTIONS'} or request.url.path=='/token':
+            if request.method in {'GET','HEAD','OPTIONS'} or request.url.path in LOGIN_PATHS:
                 raise
             raise RequestNotSent(str(exc) if type(exc) is ExecutionBlocked else type(exc).__name__) from exc
-        if (self.quote_timeout_seconds is not None and request.method=='GET'
-                and '/Cotizacion' in request.url.path and 'seriehistorica' not in request.url.path):
+        if self.quote_timeout_seconds is not None and quote_read(request):
             # HTTPX inactivity bounds apply only to quote reads. Auth, account,
             # historical reads, POST and DELETE keep their existing behavior.
             request.extensions['timeout']={name:float(self.quote_timeout_seconds)
