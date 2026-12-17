@@ -82,6 +82,17 @@ def config_hash(config):
     return hashlib.sha256(json.dumps(config, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def config_hashes(config):
+    """The hashes a state may hold for this configuration, whatever its broker_api.
+
+    broker_api is the only key the state check ignores, so a state can move between
+    APIs (`argbot live` allows that only between sessions, with nothing at the broker).
+    config_hash itself is unchanged, so released states keep their hash. Every other
+    key, count_trades_from_shares included, still counts."""
+    rest = {k: v for k, v in config.items() if k != 'broker_api'}
+    return {config_hash(rest)} | {config_hash(dict(rest, broker_api=api)) for api in BROKER_APIS}
+
+
 def sector_full(config, symbol, occupied):
     """Configurable concentration bound: positions plus active orders per sector.
 
@@ -285,7 +296,8 @@ class MechanicalRules(RuleEngine):
 
 
 class Candidate:
-    def __init__(self, controller, market, config, *, clock, monotonic=None, quote_sleep=None, exchange=None):
+    def __init__(self, controller, market, config, *, clock, monotonic=None, quote_sleep=None, exchange=None,
+                 broker_api=None):
         validate_config(config)
         from argbot.lock import account_key
         if controller.lease.key != account_key(config['account_id']):
@@ -304,10 +316,17 @@ class Candidate:
             'risk_paused':False, 'incidents':[], 'exclusions':{}, 'last_cycle':None,
             'equity':str(money(controller.state['cash']) + sum(money(p['cost']) for p in controller.state['positions'].values()) + sum(money(o['hold']) for o in controller.state['orders'].values()))}
         provenance = controller.state.get('provenance') or {}
-        if provenance.get('config_hash') and provenance['config_hash'] != config_hash(config):
+        if provenance.get('config_hash') and provenance['config_hash'] not in config_hashes(config):
             raise ValueError('Migration configuration changed; prepare a reviewed migration')
-        if self.runtime['config_hash'] != config_hash(config):
+        if self.runtime['config_hash'] not in config_hashes(config):
             raise ValueError('Configuration changed; explicit migration required')
+        # A live session records the API it uses (absent means v2). A different API
+        # than the state's needs the switch `argbot live` checks and records before
+        # the session; a new state has no API yet.
+        if broker_api is not None:
+            if controller.state.get('strategy') and self.runtime.get('broker_api', 'v2') != broker_api:
+                raise ValueError('broker_api changed without a recorded switch')
+            self.runtime['broker_api'] = broker_api
         self.session = None
         self.rules = None
         self.rows = {}

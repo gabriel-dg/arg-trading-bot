@@ -149,8 +149,8 @@ Las claves de configuración están en castellano cuando vienen del vocabulario 
 | `max_scale_change_pct` | maximum scale change | Si el último precio difiere del cierre anterior en más que esto, la cotización se trata como un posible split sin ajustar. |
 | `http_session_budget` | HTTP session budget | Máximo de pedidos HTTP por sesión, incluidos lecturas, escrituras y autenticación. |
 | `http_management_reserve` | HTTP management reserve | Parte de ese presupuesto que se reserva para que los pedidos ordinarios de datos de mercado se corten antes, y quede margen para órdenes, lecturas de cuenta y cotizaciones prioritarias. |
-| `broker_api` | broker API | Opcional. La API de IOL que usa `argbot live` durante toda la rueda: `v2` (por defecto, también si falta) o `iolapi`, el adaptador experimental para la API nueva de IOL (ver [La API nueva de IOL (experimental)](#la-api-nueva-de-iol-experimental)). Cualquier otro valor se rechaza. El modo paper no la usa. Agregar la clave, aunque sea con `v2`, cambia el hash de configuración, así que definila al crear la carpeta de estado. |
-| `count_trades_from_shares` | trade count from shares | Opcional, apagada salvo `true`, y solo se acepta con `"broker_api": "iolapi"`. La API nueva no informa cantidad de operaciones; con esta opción, las acciones negociadas ocupan su lugar. Cambia el hash de configuración igual que `broker_api`. |
+| `broker_api` | broker API | Opcional. La API de IOL que usa `argbot live` durante toda la rueda: `v2` (por defecto, también si falta) o `iolapi`, el adaptador experimental para la API nueva de IOL (ver [La API nueva de IOL (experimental)](#la-api-nueva-de-iol-experimental)). Cualquier otro valor se rechaza. El modo paper no la usa. Es la única clave que el hash de configuración ignora, así que un estado existente puede cambiarla, pero solo entre ruedas, sin órdenes abiertas y sin posiciones (ver [La API nueva de IOL (experimental)](#la-api-nueva-de-iol-experimental)). |
+| `count_trades_from_shares` | trade count from shares | Opcional, apagada salvo `true`, y solo se acepta con `"broker_api": "iolapi"`. La API nueva no informa cantidad de operaciones; con esta opción, las acciones negociadas ocupan su lugar. A diferencia de `broker_api`, forma parte del hash de configuración: agregar la clave, aunque sea con `false`, o cambiarla requiere una carpeta de estado nueva. |
 | `advisor.capture_enabled` | advisor capture | Opcional, apagada salvo `true`. En cada ventana de entrada el bot además escribe en su propio archivo de estado un lote para un asesor sombra opcional: los símbolos candidatos con cuatro rasgos cada uno (caída, rango del día, precio contra VWAP, spread), más los excluidos y los elegidos por la regla; sin datos de cuenta. Sin red, sin modelo y sin cambios en las órdenes. Agregar el bloque, aunque sea con `false`, cambia el hash de configuración, así que definilo al crear la carpeta de estado. |
 
 ### Claves de la estrategia
@@ -524,8 +524,9 @@ adaptador por defecto y el que describen los pasos de arriba. `iolapi` (`iolapi.
 leerlo y probarlo offline, y tiene un límite conocido sobre la identidad de la cuenta, que
 se describe abajo. Para operar en live, conviene seguir con v2.
 
-**Cómo activarla.** Poné `"broker_api": "iolapi"` en la config de estrategia al crear la
-carpeta de estado (ver Claves operativas). Las credenciales salen de `IOL_USERNAME` e
+**Cómo activarla.** Poné `"broker_api": "iolapi"` en la config de estrategia (ver Claves
+operativas). Una carpeta de estado existente cambia de API solo como se describe más abajo,
+en "Pasar un estado de v2 a iolapi". Las credenciales salen de `IOL_USERNAME` e
 `IOL_PASSWORD`, igual que con v2. `argbot live` controla las dos antes de chequear el día
 hábil y el reloj y antes de cualquier conexión, y se detiene si falta alguna. Las dos
 habilitaciones de live (`LIVE_TRADING=true` y la frase escrita) siguen vigentes, y la rueda
@@ -545,9 +546,36 @@ se detiene con `no_recent_orders`; los otros motivos son `order_not_found`,
 `order_mismatch` y `read_failed`. Los logs y los errores nombran solo el motivo, nunca un
 número de cuenta ni de orden. En esos casos, usá v2.
 
-Tal como se publica, este límite detiene toda rueda con `iolapi`. Una carpeta de estado
-queda atada a la configuración con la que se creó, así que un estado que operó con v2 no
-puede pasar a `iolapi`, y una carpeta de estado nueva no tiene órdenes para la prueba.
+Una carpeta de estado nueva no tiene órdenes para la prueba, así que una rueda con `iolapi`
+no puede arrancar desde una.
+
+**Pasar un estado de v2 a iolapi.** Una carpeta de estado queda atada a la configuración con
+la que se creó, salvo `broker_api`, que el hash de configuración ignora. Para usar `iolapi`,
+empezá con v2 y cambiá después:
+
+1. Operá el estado con v2 hasta que todas las órdenes estén terminadas y el bot no tenga
+   ninguna posición.
+2. En un día hábil posterior, antes de que arranque cualquier rueda de ese estado ese día,
+   cambiá solo `broker_api` a `iolapi`. Dejá todas las demás claves exactamente como
+   estaban.
+3. Arrancá `argbot live` como siempre. Antes del control del reloj, del presupuesto de
+   pedidos y de cualquier pedido, compara la API registrada en el estado (si falta, es v2)
+   con la configurada. Permite el cambio solo si todas las órdenes del estado están
+   terminadas, ninguna rueda del estado arrancó ese día (no hay presupuesto de pedidos
+   registrado para ese día) y el bot no tiene ninguna posición. Si no, se detiene con un
+   mensaje que nombra la condición que falló, no envía nada y deja el estado sin cambios.
+
+Un cambio permitido queda registrado en el estado: el registro de la estrategia guarda
+`broker_api` y una entrada en `broker_api_changes` (desde, hacia y hora), y un evento del
+libro durable de órdenes lleva el mismo cambio. Cada rueda registra la API con la que corre.
+Después, la prueba de la cuenta busca las órdenes terminadas de v2 del estado, así que
+tienen que ser de los últimos 30 días. Volver a v2 sigue las mismas reglas.
+
+Un estado de v2 puede cambiar solo con `count_trades_from_shares` apagada, es decir, sin la
+clave: v2 rechaza la clave en `true`, y el hash la sigue contando, así que agregarla aunque
+sea con `false` bloquea el estado. Activarla más adelante requiere una carpeta de estado
+nueva, y una carpeta de estado nueva no puede pasar la prueba de la cuenta
+(`no_recent_orders`).
 
 **Cantidad de operaciones.** Las cotizaciones de la API nueva no traen cantidad de
 operaciones. Con `"count_trades_from_shares": true` (solo con `iolapi`), las acciones
@@ -608,8 +636,10 @@ instrumentos con cantidad mínima mayor que 1. No imita ejecuciones parciales ni
 frecuencia, y no está conectado a ningún comando. `tests/test_iolapi_session.py` lo usa
 para una rueda de punta a punta sobre el cableado live: la prueba de la cuenta, una compra,
 una ejecución cuyos costos llegan tarde y una venta por stop. También controla que, con un
-estado sin órdenes recientes, la prueba falle sin enviar ninguna búsqueda. Los otros archivos
-`tests/test_iolapi*.py` cubren el cliente, la renovación del token, los lectores, los datos
+estado sin órdenes recientes, la prueba falle sin enviar ninguna búsqueda.
+`tests/test_iolapi_switch.py` opera un estado con el simulador offline de v2, lo pasa a
+`iolapi` el día hábil siguiente y sigue con `SyntheticNewAPI`. También cubre cada cambio
+rechazado y el hash de configuración. Los otros archivos `tests/test_iolapi*.py` cubren el cliente, la renovación del token, los lectores, los datos
 de mercado, la cantidad de operaciones, el presupuesto y el cableado live.
 
 ```bash

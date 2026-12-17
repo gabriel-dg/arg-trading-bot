@@ -145,8 +145,8 @@ Config keys are in Spanish where they come from the original trading vocabulary;
 | `max_scale_change_pct` | maximum scale change | If the last price differs from the previous close by more than this, the quote is treated as a possible unadjusted split. |
 | `http_session_budget` | HTTP session budget | Maximum HTTP requests per session, including reads, writes and authentication. |
 | `http_management_reserve` | HTTP management reserve | Part of that budget held back so ordinary market-data requests stop first, leaving room for orders, account reads and priority quotes. |
-| `broker_api` | broker API | Optional. The IOL API that `argbot live` uses for the whole session: `v2` (the default, also when absent) or `iolapi`, the experimental adapter for IOL's new API (see [IOL's new API (experimental)](#iols-new-api-experimental)). Any other value is refused. Paper mode does not use it. Adding the key, even as `v2`, changes the configuration hash, so set it when the state folder is created. |
-| `count_trades_from_shares` | trade count from shares | Optional, off unless `true`, and accepted only with `"broker_api": "iolapi"`. The new API gives no trade count; with this on, shares traded stand in for it. It changes the configuration hash like `broker_api`. |
+| `broker_api` | broker API | Optional. The IOL API that `argbot live` uses for the whole session: `v2` (the default, also when absent) or `iolapi`, the experimental adapter for IOL's new API (see [IOL's new API (experimental)](#iols-new-api-experimental)). Any other value is refused. Paper mode does not use it. It is the only key the configuration hash ignores, so an existing state can change it, but only between sessions with no open order and no position (see [IOL's new API (experimental)](#iols-new-api-experimental)). |
+| `count_trades_from_shares` | trade count from shares | Optional, off unless `true`, and accepted only with `"broker_api": "iolapi"`. The new API gives no trade count; with this on, shares traded stand in for it. Unlike `broker_api`, it is part of the configuration hash: adding the key, even as `false`, or changing it needs a new state folder. |
 | `advisor.capture_enabled` | advisor capture | Optional, off unless `true`. At each entry window the bot also writes a batch into its own state file for an optional shadow advisor: the candidate symbols with four features each (drawdown, day range, price to VWAP, spread), plus the excluded and rule-selected symbols; no account data. No network, no model, no change to orders. Adding the block, even as `false`, changes the configuration hash, so set it when the state folder is created. |
 
 ### Strategy keys
@@ -504,8 +504,9 @@ and `iolapi_market.py`) talks to IOL's newer API (`api.iolinversiones.com`, logi
 `/auth/token`). It is **experimental**: it is published to be read and tested offline, and
 it has a known limit on account identity, described below. Keep v2 for live use.
 
-**Turning it on.** Set `"broker_api": "iolapi"` in the strategy config when the state
-folder is created (see Operating keys). Credentials come from `IOL_USERNAME` and
+**Turning it on.** Set `"broker_api": "iolapi"` in the strategy config (see Operating
+keys). An existing state folder changes API only as described in "Switching a state from
+v2 to iolapi" below. Credentials come from `IOL_USERNAME` and
 `IOL_PASSWORD`, as with v2. `argbot live` checks both before the trading-day check, the
 clock check or any connection, and stops if one is missing. Both live gates
 (`LIVE_TRADING=true` and the typed phrase) still apply, and the session logs a warning that
@@ -523,9 +524,32 @@ reconciliation or order. A state without such orders stops with `no_recent_order
 other reasons are `order_not_found`, `order_mismatch` and `read_failed`. Logs and errors
 name the reason only, never an account or order number. In those cases, use v2.
 
-As published, this limit stops every `iolapi` session. A state folder is bound to the
-configuration it was created with, so a state that traded through v2 cannot switch to
-`iolapi`, and a new state folder has no orders to prove.
+A new state folder has no orders to prove, so an `iolapi` session cannot start from one.
+
+**Switching a state from v2 to iolapi.** A state folder is bound to the configuration it
+was created with, except for `broker_api`, which the configuration hash ignores. To use
+`iolapi`, start on v2 and switch later:
+
+1. Run the state on v2 until every order is finished and the bot holds no position.
+2. On a later trading day, before any session of that state starts that day, change only
+   `broker_api` to `iolapi`. Leave every other key exactly as it was.
+3. Start `argbot live` as usual. Before the clock check, the request budget or any
+   request, it compares the API recorded in the state (absent means v2) with the
+   configured one. It allows the change only if every order of the state is finished, no
+   session of the state started that day (no request budget recorded for it) and the bot
+   holds no position. Otherwise it stops with a message that names the failed condition,
+   sends nothing and leaves the state unchanged.
+
+An allowed switch is recorded in the state: the strategy record gets `broker_api` and an
+entry in `broker_api_changes` (from, to and time), and one ledger event carries the same
+change. Every session records the API it runs on. The state's finished v2 orders are then
+the ones the account proof looks up, so they must be from the last 30 days. Switching back
+to v2 follows the same rules.
+
+A v2 state can switch only with `count_trades_from_shares` off, meaning absent: v2 refuses
+the key set to `true`, and the hash still counts it, so adding it even as `false` blocks
+the state. Turning it on later needs a new state folder, and a new state folder cannot
+pass the account proof (`no_recent_orders`).
 
 **Trade count.** The new API's quotes have no trade count. With
 `"count_trades_from_shares": true` (only with `iolapi`), the shares traded
@@ -581,8 +605,10 @@ idempotency key and instruments with a minimum quantity above 1. It does not imi
 partial fills or rate limits, and it is not wired to any command.
 `tests/test_iolapi_session.py` uses it for an end-to-end session over the live wiring: the
 account proof, a buy, a fill whose charges post late, and a stop sale. It also checks that,
-for a state with no recent orders, the proof fails without sending any lookup. The other
-`tests/test_iolapi*.py` files cover the client, token refresh, readers, market data,
+for a state with no recent orders, the proof fails without sending any lookup.
+`tests/test_iolapi_switch.py` runs a state on v2's offline simulator, switches it on the
+next trading day and continues on `SyntheticNewAPI`. It also covers each refused switch and
+the configuration hash. The other `tests/test_iolapi*.py` files cover the client, token refresh, readers, market data,
 trade count, budget and live wiring.
 
 ```bash

@@ -41,7 +41,8 @@ IOLAPI_EXPERIMENTAL = (
 IOLAPI_PROOF_HELP = {
     "no_recent_orders": "the state holds no finished order with a broker number from the last {days} days, "
                         "so this session cannot be shown to be the configured account. This is a known "
-                        "limit of the experimental iolapi adapter: run this state with broker_api v2",
+                        "limit of the experimental iolapi adapter: run this state with broker_api v2, "
+                        "then switch on a new trading day with no open order and no position",
     "order_not_found": "a recent order of the state was not found in this session's account",
     "order_mismatch": "a recent order of the state differs in this session's account",
     "read_failed": "the orders needed for the proof could not be read",
@@ -173,6 +174,49 @@ def market(cfg, client, budget):
     return IOLMarket(client, budget)
 
 
+def switch_broker_api(controller, cfg, day: date, *, now=None) -> None:
+    """Lets a state change broker_api only between sessions, with nothing at the broker.
+
+    Runs before the clock check, the session budget and any request. A state without a
+    recorded API ran on v2; a new state has none yet and nothing to switch. A change is
+    allowed only if every order of the state is finished, no session of this state
+    started today (no budget recorded for `day`) and the bot holds no position. Otherwise
+    it raises ExecutionBlocked naming the failed condition and writes nothing. An allowed
+    change is recorded in the strategy state (broker_api, broker_api_changes) with one
+    commit, whose audit event carries the change."""
+    from argbot.execution import TERMINAL, ExecutionBlocked
+    from argbot.strategy.candidate import config_hashes
+
+    state = controller.state
+    runtime = state.get("strategy")
+    api = broker_api(cfg)
+    if not runtime:
+        return
+    stored = runtime.get("broker_api", "v2")
+    if stored == api:
+        return
+    refused = f"broker_api changes from {stored} to {api}, refused: "
+    unchanged = " Nothing was sent and the state is unchanged."
+    if runtime.get("config_hash") not in config_hashes(cfg):
+        raise ExecutionBlocked(refused + "other settings changed too; explicit migration required." + unchanged)
+    unfinished = [o for o in state["orders"].values() if o["state"] not in TERMINAL]
+    if unfinished:
+        raise ExecutionBlocked(refused + f"{len(unfinished)} order(s) of the state are not finished. "
+                               f"Let them finish on {stored} first." + unchanged)
+    if (state.get("http_budget") or {}).get("day") == day.isoformat():
+        raise ExecutionBlocked(refused + "a session of this state already started today. "
+                               "Switch on a new trading day." + unchanged)
+    if state["positions"]:
+        raise ExecutionBlocked(refused + f"the bot holds {len(state['positions'])} position(s). "
+                               f"Close them on {stored} first." + unchanged)
+    change = {"from": stored, "to": api, "at": (now or datetime.now(timezone.utc)).isoformat()}
+    runtime["broker_api"] = api
+    runtime["broker_api_changes"] = list(runtime.get("broker_api_changes") or []) + [change]
+    controller.strategy_checkpoint(runtime, {}, note={"broker_api_change": change})
+    LOG.warning("broker_api changed from %s to %s on this state, between sessions, "
+                "with no open order and no position.", stored, api)
+
+
 def run_live_iol(config_path: Path, state_dir: Path, *, environ=None, ask=input, interactive=None,
                  today: date | None = None) -> None:
     """One admitted session against IOL. Credentials come from IOL_USERNAME / IOL_PASSWORD.
@@ -180,6 +224,7 @@ def run_live_iol(config_path: Path, state_dir: Path, *, environ=None, ask=input,
     broker_api in the configuration picks one whole API for the session: v2 (the default,
     also when absent) or the experimental new API, iolapi. A session never mixes them and
     an iolapi session never falls back to v2: anything it needs that is missing stops it.
+    A state changes API only through switch_broker_api, checked before any request.
     """
     require_live_opt_in(environ=environ, ask=ask, interactive=interactive)
     import httpx
@@ -213,15 +258,18 @@ def run_live_iol(config_path: Path, state_dir: Path, *, environ=None, ask=input,
         ExecutionController.prepare(state_dir, cfg["account_id"], cash=cfg["assigned_capital"],
                                     external_positions=cfg.get("external_positions") or {},
                                     fee_reserve=cfg["fee_reserve"])
-    raw_clock = measure_clock()
-    offsets = raw_clock["offsets_seconds"]
-    if len(offsets) != 3 or any(abs(x) > 10 for x in offsets):
-        raise ExecutionBlocked("Initial clock rejected")
-    evidence = dict(raw_clock, session=day.isoformat(), samples=3, offset_seconds=max(offsets, key=abs))
-    (state_dir / "clock.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
-    pc_clock = lambda: datetime.now(timezone.utc)  # noqa: E731
-    exchange = ExchangeClock(pc_clock, timing.monotonic, measure=measure_clock)
     with ExecutionController(state_dir, cfg["account_id"], None) as controller, ExitStack() as stack:
+        # A broker_api change is checked first: a refused one sends nothing, not even
+        # the clock check, and writes nothing.
+        switch_broker_api(controller, cfg, day)
+        raw_clock = measure_clock()
+        offsets = raw_clock["offsets_seconds"]
+        if len(offsets) != 3 or any(abs(x) > 10 for x in offsets):
+            raise ExecutionBlocked("Initial clock rejected")
+        evidence = dict(raw_clock, session=day.isoformat(), samples=3, offset_seconds=max(offsets, key=abs))
+        (state_dir / "clock.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+        pc_clock = lambda: datetime.now(timezone.utc)  # noqa: E731
+        exchange = ExchangeClock(pc_clock, timing.monotonic, measure=measure_clock)
         # The new API needs about twice the requests of v2 for the same work.
         budget = SessionBudget(controller, day, *session_limits(cfg))
         end = session_end(cfg)
@@ -235,7 +283,8 @@ def run_live_iol(config_path: Path, state_dir: Path, *, environ=None, ask=input,
             account = controller.broker.account()
             if account.account_id != cfg["account_id"]:
                 raise ExecutionBlocked("account_id in the configuration does not match the broker account")
-        bot = Candidate(controller, market(cfg, client, budget), cfg, clock=pc_clock, exchange=exchange)
+        bot = Candidate(controller, market(cfg, client, budget), cfg, clock=pc_clock, exchange=exchange,
+                        broker_api=api)
         bot.start_session(day, previous, clock_evidence=evidence)
         # The new API's readers carry the configured account_id itself, so comparing it
         # proves nothing. The session proves the account with the state's own recent
