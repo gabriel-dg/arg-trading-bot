@@ -1,0 +1,412 @@
+"""Live wiring of the broker_api switch: run_live_iol uses one whole API, v2 by default.
+
+The experimental new API (iolapi) never falls back to v2: whatever it needs that is
+missing stops the session. It proves the configured account before the first
+reconciliation and any order, and runs with the HTTP libraries silenced (httpx logs
+whole URLs, transaction_id included).
+
+Offline: httpx.MockTransport, a stub candidate, a synthetic clock. Every symbol, account,
+order number and amount here is invented.
+"""
+import io
+import json
+import logging
+import socket
+import sys
+from datetime import date, datetime, timedelta, timezone
+
+import httpx
+import pytest
+
+from test_iolapi_market import RECEIVED, FakeMarketClient
+from test_iolapi_readers import (NUMBERS, OPS, DatedIOL, balances, book, book_order, client_for, dated_order,
+                                 envelope, listing, positions, row_for)
+from test_operational_candidate import config as candidate_config
+from argbot import live, logging_config, ntp
+from argbot.brokers.iol.adapter import IOLExecutionBroker, NoReplayIOLClient
+from argbot.brokers.iol.exceptions import IOLAuthError
+from argbot.brokers.iol.iolapi import IOLApiClient, IOLApiExecutionBroker
+from argbot.brokers.iol.iolapi_market import IOLApiMarket
+from argbot.brokers.iol.iolapi_readers import AccountNotProven, art_today
+from argbot.brokers.iol.market import IOLMarket
+from argbot.execution import ExecutionBlocked, ExecutionController
+from argbot.market import quote as validate_quote
+from argbot.strategy import candidate
+from argbot.strategy.candidate import validate_config
+
+DAY = date(2030, 3, 6)  # a Wednesday: the session the stub candidate is admitted to
+ENV = {"LIVE_TRADING": "true", "IOL_USERNAME": "fictional-user", "IOL_PASSWORD": "fictional-pass"}
+BALANCES = "/broker/accounts/AR/balances"
+POSITIONS = "/broker/accounts/AR/positions"
+SECRETS = (NUMBERS[0], "900001")
+# Not the root logger: pytest swaps its own handlers there between test phases.
+LOGGERS = live.API_LOGGERS + ("httpcore.http11", "argbot.brokers.iol.auth_events", "argbot.live", "argbot")
+
+
+@pytest.fixture(autouse=True)
+def restore_loggers():
+    """run_live_iol silences process-wide loggers; later tests must find them as they were
+    (test_logging_redaction reads argbot.brokers.iol.client and .auth at INFO/DEBUG)."""
+    saved = []
+    for name in LOGGERS:
+        logger = logging.getLogger(name)
+        saved.append((logger, logger.level, logger.disabled, list(logger.handlers), list(logger.filters),
+                      logger.propagate))
+    yield
+    for logger, level, disabled, handlers, filters, propagate in saved:
+        logger.setLevel(level)  # setLevel, not .level: it also clears the isEnabledFor cache
+        logger.disabled = disabled
+        logger.handlers[:] = handlers
+        logger.filters[:] = filters
+        logger.propagate = propagate
+
+
+def config(account="synthetic-live", **over):
+    cfg = candidate_config(account)
+    cfg.update(over)
+    return cfg
+
+
+def offline():
+    return httpx.Client(transport=httpx.MockTransport(lambda request: pytest.fail("network")))
+
+
+def token_response():
+    return httpx.Response(200, json=envelope({"access_token": "a", "refresh_token": "r", "expires_in": 1200,
+                                              "token_type": "bearer"}))
+
+
+# -- selection ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("over", [{}, {"broker_api": "v2"}])
+def test_the_default_and_v2_wire_the_v2_classes(over):
+    cfg = config(**over)
+    validate_config(cfg)
+    assert live.broker_api(cfg) == "v2"
+    with offline() as http:
+        client, broker = live.connect(cfg, http, "fictional", "fictional")
+        assert type(client) is NoReplayIOLClient and type(broker) is IOLExecutionBroker
+        assert type(live.market(cfg, client, None)) is IOLMarket
+
+
+def test_iolapi_wires_the_new_classes_over_the_session_client():
+    cfg = config(broker_api="iolapi")
+    validate_config(cfg)
+    with offline() as http:
+        client, broker = live.connect(cfg, http, "fictional", "fictional")
+        assert type(client) is IOLApiClient and type(broker) is IOLApiExecutionBroker
+        assert broker.client is client and client._http is http and client.auth._http is http
+        assert type(live.market(cfg, client, None)) is IOLApiMarket
+
+
+def test_the_token_is_renewed_a_full_cycle_plus_slack_before_expiry():
+    cfg = config(broker_api="iolapi")
+    with offline() as http:
+        client, _ = live.connect(cfg, http, "fictional", "fictional")
+    assert client.auth.refresh_margin == live.refresh_margin(cfg) == 300 + live.REFRESH_SLACK_SECONDS
+    assert live.refresh_margin({}) == live.refresh_margin(cfg)  # 300 s is also the default poll
+    assert live.refresh_margin({"poll_seconds": 60}) == 60 + live.REFRESH_SLACK_SECONDS
+
+
+@pytest.mark.parametrize("value", ["v3", "IOLAPI", None, 2, ["iolapi"]])
+def test_an_unknown_api_is_refused_and_never_read_as_v2(value):
+    with pytest.raises(ValueError, match="broker API"):
+        validate_config(config(broker_api=value))
+    with pytest.raises(ExecutionBlocked, match="Unsupported broker API"):
+        live.broker_api({"broker_api": value})
+    with offline() as http, pytest.raises(ExecutionBlocked, match="Unsupported broker API"):
+        live.connect(config(broker_api=value), http, "fictional", "fictional")
+    with pytest.raises(ExecutionBlocked, match="Unsupported broker API"):
+        live.market(config(broker_api=value), FakeMarketClient(), None)
+
+
+@pytest.mark.parametrize("over,expected", [
+    ({"broker_api": "iolapi"}, False),
+    ({"broker_api": "iolapi", "count_trades_from_shares": False}, False),
+    ({"broker_api": "iolapi", "count_trades_from_shares": True}, True),
+])
+def test_the_trade_count_from_shares_reaches_the_market_only_when_opted_in(over, expected):
+    cfg = config(**over)
+    validate_config(cfg)
+    market = live.market(cfg, FakeMarketClient(), None)
+    assert type(market) is IOLApiMarket and market.count_trades_from_shares is expected
+    assert ("cantidadOperaciones" in market.quote("AAA")) is expected
+
+
+@pytest.mark.parametrize("shares", [False, True])
+def test_the_live_market_still_refuses_a_minimum_quantity_above_one(shares):
+    market = live.market(config(broker_api="iolapi", count_trades_from_shares=shares), FakeMarketClient(10), None)
+    payload = market.quote("AAA")
+    assert payload["laminaMinima"] == 10
+    with pytest.raises(ValueError, match="^unsupported_currency_settlement_units$"):
+        validate_quote(payload, "AAA", RECEIVED, max_age=60, max_spread=0.05)
+
+
+def test_connect_hands_the_book_to_the_readers_so_old_orders_are_found():
+    today = art_today()
+    old = dated_order("L-old", "770311", today - timedelta(days=45), symbol="QA0")
+    recent = dated_order("L-new", "770312", today - timedelta(days=1), symbol="QA1")
+    iol = DatedIOL([old, recent])
+
+    def handler(request):
+        if request.url.path == "/auth/token":
+            return token_response()
+        p = request.url.params
+        start, end = date.fromisoformat(p["start_date"]), date.fromisoformat(p["end_date"])
+        if request.url.path == OPS:
+            return listing(iol.operations(start, end, transaction_id=p.get("transaction_id")))
+        return listing(iol.activities(start, end))
+    cfg = config(broker_api="iolapi")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        _, broker = live.connect(cfg, http, "fictional", "fictional", book=book(old, recent))
+        broker.prove_account()
+        view = broker.order("770311")
+    assert (view.broker_id, view.status, view.account_id) == ("770311", "filled", cfg["account_id"])
+
+
+# -- logging -----------------------------------------------------------------------------
+
+@pytest.fixture
+def captured():
+    """Every record that reaches the root logger, at DEBUG, formatted."""
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(logging.Formatter("%(name)s %(levelname)s %(message)s"))
+    root = logging.getLogger()
+    level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    logging.getLogger("argbot").setLevel(logging.NOTSET)  # restored by restore_loggers
+    try:
+        yield stream
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+
+
+def look_up_one_order():
+    """One order lookup through a real httpx client, plus an httpcore debug line."""
+    client, http = client_for(lambda request: listing([]))
+    with http:
+        client.operations(DAY, DAY, transaction_id=NUMBERS[0], state="all", country="AR")
+    logging.getLogger("httpcore.http11").debug("send_request_headers.started %s", NUMBERS[0])
+
+
+def test_live_silences_the_http_libraries_and_the_new_api_client(captured):
+    stream = captured
+    for name in live.API_LOGGERS + ("httpcore.http11",):  # as a fresh process starts
+        logging.getLogger(name).setLevel(logging.NOTSET)
+        logging.getLogger(name).disabled = False
+    look_up_one_order()
+    before = stream.getvalue()
+    # The leak is real: httpx logs the whole URL at INFO, transaction_id included.
+    assert "transaction_id=" + NUMBERS[0] in before
+    assert f"GET {OPS} -> 200" in before and "httpcore.http11 DEBUG" in before
+    stream.seek(0)
+    stream.truncate()
+
+    live.silence_api_loggers()
+    look_up_one_order()
+    for name in live.API_LOGGERS:
+        logging.getLogger(name).warning("warning about %s", NUMBERS[0])
+    logging.getLogger("argbot.brokers.iol.auth_events").warning(
+        "New API refresh refused (HTTP 401, refused): fallback password login 1")
+    after = stream.getvalue()
+    assert NUMBERS[0] not in after and OPS not in after
+    assert "fallback password login 1" in after  # session events stay visible
+    for name in live.API_LOGGERS:
+        logger = logging.getLogger(name)
+        assert logger.disabled and logger.level >= logging.WARNING
+    # httpcore logs from child loggers with no level of their own: they inherit the floor.
+    assert not logging.getLogger("httpcore.http11").isEnabledFor(logging.INFO)
+    assert {"httpx", "httpcore", "argbot.brokers.iol.iolapi"} <= set(live.API_LOGGERS)
+    assert "argbot.brokers.iol.auth_events" not in live.API_LOGGERS
+
+
+# -- run_live_iol, offline -----------------------------------------------------------------
+
+def recent_order():
+    created = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    return book_order("L1", NUMBERS[0], created, state="cancelled")
+
+
+def wire(tmp_path, monkeypatch, respond, *, orders=None, **over):
+    """Everything run_live_iol touches besides the broker, offline. Returns the config
+    path, the state folder and the log of candidate and reconciliation calls."""
+    cfg = config(f"synthetic-live:{tmp_path}", **over)
+    path = tmp_path / "strategy.json"
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    state = tmp_path / "state"
+    ExecutionController.prepare(state, cfg["account_id"], cash=cfg["assigned_capital"],
+                                fee_reserve=cfg["fee_reserve"])
+    if orders:
+        file = state / "execution-state.json"
+        data = json.loads(file.read_text(encoding="utf-8"))["state"]
+        data["orders"] = orders
+        ExecutionController._write(file, data)
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: pytest.fail("real socket"))
+    monkeypatch.setattr(httpx, "HTTPTransport", lambda **k: httpx.MockTransport(respond))
+    monkeypatch.setattr(ntp, "measure_clock", lambda *a, **k: {
+        "checked_at": datetime.now(timezone.utc).isoformat(), "source": "synthetic",
+        "offsets_seconds": [0.1, 0.2, 0.1]})
+    monkeypatch.setattr(logging_config, "configure_live_logging", lambda *a, **k: None)
+    calls = []
+
+    class StubCandidate:
+        def __init__(self, controller, market, cfg, **kw):
+            calls.append(("candidate", type(controller.broker).__name__, type(market).__name__))
+
+        def start_session(self, *a, **k):
+            calls.append("start_session")
+
+        def run_session(self, **k):
+            calls.append("run_session")
+
+    real = ExecutionController.reconcile
+
+    def reconcile(self):
+        calls.append("reconcile")
+        return real(self)
+    monkeypatch.setattr(candidate, "Candidate", StubCandidate)
+    monkeypatch.setattr(ExecutionController, "reconcile", reconcile)
+    return path, state, calls
+
+
+def run(path, state, environ=ENV):
+    live.run_live_iol(path, state, environ=dict(environ), ask=lambda prompt: live.CONFIRMATION,
+                      interactive=True, today=DAY)
+
+
+def budget_of(state):
+    return json.loads((state / "execution-state.json").read_text(encoding="utf-8"))["state"]["http_budget"]
+
+
+def live_messages(caplog, level):
+    return [r.getMessage() for r in caplog.records if r.name == "argbot.live" and r.levelno == level]
+
+
+def test_the_gates_still_refuse_an_iolapi_configuration(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    path, state, calls = wire(tmp_path, monkeypatch, lambda request: pytest.fail("network"), broker_api="iolapi")
+    monkeypatch.setattr(ntp, "measure_clock", lambda *a, **k: pytest.fail("clock read before the gates"))
+    attempts = [dict(environ={k: v for k, v in ENV.items() if k != "LIVE_TRADING"}),
+                dict(environ=dict(ENV, LIVE_TRADING="TRUE")),
+                dict(environ=ENV, ask=lambda prompt: "yes"),
+                dict(environ=ENV, interactive=False)]
+    for attempt in attempts:
+        kwargs = dict(ask=lambda prompt: live.CONFIRMATION, interactive=True, today=DAY)
+        kwargs.update(attempt)
+        with pytest.raises(live.LiveTradingDisabled):
+            live.run_live_iol(path, state, **kwargs)
+    assert calls == [] and not (state / "clock.json").exists()
+    assert live_messages(caplog, logging.WARNING) == []  # the configuration was never read
+
+
+@pytest.mark.parametrize("numbered,answer,reason", [
+    (False, None, "no_recent_orders"),
+    (True, "empty", "order_not_found"),
+    (True, "other", "order_mismatch"),
+    (True, "error", "read_failed"),
+])
+def test_a_failed_proof_stops_before_any_reconciliation_or_order(tmp_path, monkeypatch, caplog, numbered,
+                                                                 answer, reason):
+    caplog.set_level(logging.DEBUG)
+    order = recent_order()
+    seen = []
+
+    def respond(request):
+        seen.append((request.method, request.url.path))
+        if request.url.path == "/auth/token":
+            return token_response()
+        if answer == "error":
+            return httpx.Response(503, text="account 900001 order " + NUMBERS[0])
+        return listing([] if answer == "empty" else [row_for(order, symbol="ZZZ", status="cancelled")])
+    path, state, calls = wire(tmp_path, monkeypatch, respond, orders=book(order) if numbered else None,
+                              broker_api="iolapi")
+    with pytest.raises(AccountNotProven) as caught:
+        run(path, state)
+    assert caught.value.reason == reason
+    assert calls == [("candidate", "IOLApiExecutionBroker", "IOLApiMarket"), "start_session"]
+    # A login and one proof lookup at most: no account read, no order, nothing from v2.
+    assert seen == ([("POST", "/auth/token"), ("GET", OPS)] if numbered else [])
+    errors = live_messages(caplog, logging.ERROR)
+    assert len(errors) == 1 and reason in errors[0]
+    if reason == "no_recent_orders":
+        assert "experimental" in errors[0] and "broker_api v2" in errors[0]
+    texts = [str(caught.value), repr(caught.value)] + [r.getMessage() for r in caplog.records]
+    assert not [t for t in texts if any(secret in t for secret in SECRETS)]
+
+
+def test_the_proof_passes_before_the_first_reconciliation(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    order = recent_order()
+    seen = []
+
+    def respond(request):
+        path = request.url.path
+        proof = path == OPS and "transaction_id" in request.url.params
+        seen.append("proof" if proof else path)
+        if path == "/auth/token":
+            return token_response()
+        if proof:
+            assert request.url.params["transaction_id"] == NUMBERS[0]
+            return listing([row_for(order, status="cancelled")])
+        if path == OPS:
+            assert request.url.params["state"] == "pending"
+            return listing([])
+        if path == BALANCES:
+            return httpx.Response(200, json=envelope(balances(t0="100000", t1="0")))
+        if path == POSITIONS:
+            return httpx.Response(200, json=envelope(positions()))
+        raise AssertionError("unexpected request")
+    path, state, calls = wire(tmp_path, monkeypatch, respond, orders=book(order), broker_api="iolapi")
+    run(path, state)
+    assert calls == [("candidate", "IOLApiExecutionBroker", "IOLApiMarket"), "start_session", "reconcile",
+                     "run_session"]
+    assert seen == ["/auth/token", "proof", BALANCES, POSITIONS, OPS]
+    counter = budget_of(state)
+    # The configured v2-sized budget (4000 / 400) doubled for the new API.
+    assert (counter["total"], counter["reserve"], counter["used"], counter["password_grants"]) == (8000, 800, 5, 1)
+    warnings = live_messages(caplog, logging.WARNING)
+    assert warnings == [live.IOLAPI_EXPERIMENTAL] and "EXPERIMENTAL" in warnings[0]
+    assert not [r for r in caplog.records if NUMBERS[0] in r.getMessage()]  # httpx stayed silent
+
+
+@pytest.mark.parametrize("missing", ["IOL_USERNAME", "IOL_PASSWORD"])
+def test_missing_new_api_credentials_stop_before_the_clock_and_any_request(tmp_path, monkeypatch, missing):
+    path, state, calls = wire(tmp_path, monkeypatch, lambda request: pytest.fail("network"), broker_api="iolapi")
+    monkeypatch.setattr(ntp, "measure_clock", lambda *a, **k: pytest.fail("clock read before the check"))
+    with pytest.raises(ExecutionBlocked, match="IOL_USERNAME and IOL_PASSWORD"):
+        run(path, state, {k: v for k, v in ENV.items() if k != missing})
+    with pytest.raises(ExecutionBlocked, match="IOL_USERNAME and IOL_PASSWORD"):
+        run(path, state, dict(ENV, **{missing: ""}))
+    assert calls == [] and not (state / "clock.json").exists()
+
+
+def test_an_unloadable_new_api_adapter_stops_the_session_without_falling_back(tmp_path, monkeypatch):
+    path, state, calls = wire(tmp_path, monkeypatch, lambda request: pytest.fail("network"), broker_api="iolapi")
+    monkeypatch.setattr(ntp, "measure_clock", lambda *a, **k: pytest.fail("clock read before the check"))
+    monkeypatch.setitem(sys.modules, "argbot.brokers.iol.iolapi_market", None)
+    with pytest.raises(ExecutionBlocked, match="could not be loaded"):
+        run(path, state)
+    assert calls == [] and not (state / "clock.json").exists()
+
+
+@pytest.mark.parametrize("over", [{}, {"broker_api": "v2"}])
+def test_v2_stays_the_default_live_api(tmp_path, monkeypatch, caplog, over):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("IOL_USERNAME", "fictional-user")
+    monkeypatch.setenv("IOL_PASSWORD", "fictional-pass")
+    seen = []
+
+    def respond(request):
+        seen.append((request.method, request.url.path))
+        return httpx.Response(503, text="unavailable")
+    path, state, calls = wire(tmp_path, monkeypatch, respond, **over)
+    with pytest.raises(IOLAuthError):
+        run(path, state)
+    assert seen == [("POST", "/token")]  # v2's login, and nothing of the new API
+    assert calls == []  # v2 checks its account before building the candidate
+    assert (budget_of(state)["total"], budget_of(state)["reserve"]) == (4000, 400)
+    assert live_messages(caplog, logging.WARNING) == []
