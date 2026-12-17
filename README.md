@@ -59,7 +59,8 @@ argbot/
   brokers/
     base.py        Broker + MarketData protocols, OrderView, AccountView
     paper.py       SyntheticExchange, PaperBroker, PaperMarket (default)
-    iol/           IOL adapter: auth, client, order/account readers, market data, budget
+    iol/           IOL adapter: auth, client, order/account readers, market data, budget (v2, the default);
+                   iolapi*.py, the experimental adapter for IOL's new API, with an offline simulator
   execution.py     durable order ledger, reconciliation before every send, never replays
   strategy/
     rules.py       pure entry and stop rules (the example strategy)
@@ -70,7 +71,7 @@ argbot/
   sessions.py      BYMA trading days (reviewed holiday calendar)
   lab/             offline research: replay and compare profiles over CSV data
   watch_positions.py  read-only terminal positions dashboard (local state only)
-  agents/          optional technical monitor (off by default, observe-only)
+  agents/          optional technical monitor and shadow advisor (off by default, observe-only)
   files.py         short shared local reads for the observers
   live.py          gated live runner (IOL)
 configs/examples/  example strategy configuration and an example ticker list
@@ -144,6 +145,8 @@ Config keys are in Spanish where they come from the original trading vocabulary;
 | `max_scale_change_pct` | maximum scale change | If the last price differs from the previous close by more than this, the quote is treated as a possible unadjusted split. |
 | `http_session_budget` | HTTP session budget | Maximum HTTP requests per session, including reads, writes and authentication. |
 | `http_management_reserve` | HTTP management reserve | Part of that budget held back so ordinary market-data requests stop first, leaving room for orders, account reads and priority quotes. |
+| `broker_api` | broker API | Optional. The IOL API that `argbot live` uses for the whole session: `v2` (the default, also when absent) or `iolapi`, the experimental adapter for IOL's new API (see [IOL's new API (experimental)](#iols-new-api-experimental)). Any other value is refused. Paper mode does not use it. Adding the key, even as `v2`, changes the configuration hash, so set it when the state folder is created. |
+| `count_trades_from_shares` | trade count from shares | Optional, off unless `true`, and accepted only with `"broker_api": "iolapi"`. The new API gives no trade count; with this on, shares traded stand in for it. It changes the configuration hash like `broker_api`. |
 | `advisor.capture_enabled` | advisor capture | Optional, off unless `true`. At each entry window the bot also writes a batch into its own state file for an optional shadow advisor: the candidate symbols with four features each (drawdown, day range, price to VWAP, spread), plus the excluded and rule-selected symbols; no account data. No network, no model, no change to orders. Adding the block, even as `false`, changes the configuration hash, so set it when the state folder is created. |
 
 ### Strategy keys
@@ -193,10 +196,13 @@ These live under the `strategy` object.
   Set it to your broker's real total cost. Taxes (income tax on gains, Bienes Personales)
   are not modelled.
 - **Lots and units**: whole shares only (lot size 1 for stocks and CEDEARs); quotes with
-  other lot sizes are rejected.
+  other lot sizes are rejected. On IOL's new API (`iolapi`), instruments whose minimum
+  quantity is not 1 are rejected the same way.
 - **Liquidity**: wide spreads (`max_spread_pct`) and thin trading
   (`entry_liquidity`, trades per minute) block entries, never exits. `entry_liquidity` is
-  optional and is not set in the example configuration.
+  optional and is not set in the example configuration. On `iolapi` with
+  `count_trades_from_shares` off, quotes carry no trade count, so a configured
+  `entry_liquidity` admits no entry.
 - **Tickers**: BYMA symbols such as local stocks and CEDEARs (`cedears`).
 - **Holidays**: the calendar in `argbot/exchange.py` and `argbot/sessions.py` covers
   **2026 only** (holidays plus closures announced during the year). Update it by hand
@@ -264,6 +270,40 @@ state folder, pass the same `--config` the bot ran with so the daily brake,
 winner-lock threshold and fee reserve match. Displayed prices are whatever the bot
 last recorded in that state folder (simulated prices for paper runs, not live quotes
 and not financial advice).
+
+## Optional agents: monitor and advisor
+
+`argbot/agents/` holds two optional helpers that run next to the bot as separate
+commands. The bot does not need them to run in paper or live mode, both are off by
+default, and neither can place, cancel or change orders.
+
+- **Technical monitor** (`argbot monitor`): reads the bot's local state and reports its
+  technical health (heartbeat, reconciliation, open orders, data delays, HTTP budget) with a
+  short model diagnosis. Details in [Technical monitor](#technical-monitor-optional-off-by-default).
+- **Shadow advisor** (`argbot advisor`): gives a second opinion on the candidates of each
+  entry window from public information and only records it; the bot ignores its verdicts.
+  Details in [Shadow advisor](#shadow-advisor-optional-off-by-default).
+
+To use them:
+
+1. Install Claude Code and sign in, so `claude` is on your PATH. Both agents call it and
+   use your own Claude Code plan.
+2. Copy `configs/examples/monitor.example.json` or `configs/examples/advisor.example.json`
+   to `configs/local/` and set `"enabled": true`. With a disabled policy the command says
+   so and exits with code 2.
+3. For the advisor only: set `"advisor": {"capture_enabled": true}` in the strategy config
+   when the state folder is created, and write the per-session authorization file
+   described in its section.
+4. Start the bot first. Then run each agent in its own terminal, with the same
+   `--state-dir` and `--config` as the bot:
+
+```bash
+argbot monitor --state-dir paper-run --once --dry-run --as-of-heartbeat   # preview: no opt-in, no model
+argbot monitor --state-dir state/live --config configs/local/my.json --policy configs/local/monitor.json
+argbot advisor-demo --output runs/advisor-demo                            # contract check: no model, no network
+argbot advisor --state-dir state/live --config configs/local/my.json \
+  --policy configs/local/advisor.json --authorization configs/local/advisor-authorization.json
+```
 
 ## Technical monitor (optional, off by default)
 
@@ -425,14 +465,17 @@ Live mode is off unless you deliberately turn it on, and it is your responsibili
    your own universe, `assigned_capital` and every parameter.
 2. Set `account_id` to the identity the IOL adapter reports for your account:
    `IOL:inversion_Argentina_Pesos:<your IOL account number>`. If it does not match,
-   `argbot live` stops before sending anything and says so.
+   `argbot live` stops before sending anything and says so. The experimental `iolapi`
+   adapter keeps this same value but cannot read it from the broker (see
+   [IOL's new API (experimental)](#iols-new-api-experimental)).
 3. If the account holds securities the bot must not manage, list them in
    `external_positions` (`{"SYMBOL": quantity}`); otherwise reconciliation fails. It is
    read only when the state folder is created.
 4. Put `IOL_USERNAME` and `IOL_PASSWORD` in the process environment (for example with
    `export` or `$env:`). The bot reads those variables itself; it does not load a `.env`
-   file. Tokens stay in memory only, unless you pass `token_path` to `IOLAuth` (a
-   plaintext JSON cache; on Windows, `chmod 0600` has no effect). Live mode always uses
+   file. With v2, tokens stay in memory only, unless you pass `token_path` to `IOLAuth` (a
+   plaintext JSON cache; on Windows, `chmod 0600` has no effect). The `iolapi` adapter
+   uses the same two variables and keeps its tokens in memory only. Live mode always uses
    IOL's production API; this project has no sandbox mode.
 5. Start it and type the confirmation phrase when asked. Without both, nothing is sent.
 
@@ -452,6 +495,99 @@ there is no supervisor or automatic restart (the state records a `heartbeat_at` 
 optional `argbot monitor` can report a stale one, but nothing restarts the bot). If the process, the
 computer or the connection stops, open positions have no stop until the bot runs again.
 Watch it yourself.
+
+## IOL's new API (experimental)
+
+`argbot/brokers/iol/` holds two adapters. v2 (`/api/v2`, login at `/token`) is the
+default and the one the steps above describe. `iolapi` (`iolapi.py`, `iolapi_readers.py`
+and `iolapi_market.py`) talks to IOL's newer API (`api.iolinversiones.com`, login at
+`/auth/token`). It is **experimental**: it is published to be read and tested offline, and
+it has a known limit on account identity, described below. Keep v2 for live use.
+
+**Turning it on.** Set `"broker_api": "iolapi"` in the strategy config when the state
+folder is created (see Operating keys). Credentials come from `IOL_USERNAME` and
+`IOL_PASSWORD`, as with v2. `argbot live` checks both before the trading-day check, the
+clock check or any connection, and stops if one is missing. Both live gates
+(`LIVE_TRADING=true` and the typed phrase) still apply, and the session logs a warning that
+the adapter is experimental. A session uses one API for its whole life: if the `iolapi`
+adapter cannot be loaded, the session stops and never falls back to v2.
+
+**Account identity.** The new API reports no account number, so it cannot confirm
+`account_id` the way v2 does. `account_id` keeps its v2 form and stays the key of the
+account lease. Order numbers are shared by both APIs, so the session proves it is the
+configured account with the state's own orders: it takes up to 3 of the most recent
+finished orders that have a broker number and were created in the last 30 days, looks each
+one up, and requires its number, symbol, side, quantity and limit to match. The proof runs
+after the session start (login and daily history reads) and before the first
+reconciliation or order. A state without such orders stops with `no_recent_orders`; the
+other reasons are `order_not_found`, `order_mismatch` and `read_failed`. Logs and errors
+name the reason only, never an account or order number. In those cases, use v2.
+
+As published, this limit stops every `iolapi` session. A state folder is bound to the
+configuration it was created with, so a state that traded through v2 cannot switch to
+`iolapi`, and a new state folder has no orders to prove.
+
+**Trade count.** The new API's quotes have no trade count. With
+`"count_trades_from_shares": true` (only with `iolapi`), the shares traded
+(`volume.shares`) are copied into `cantidadOperaciones`. `entry_liquidity` then measures
+shares per minute instead of trades per minute, and the advisor's `trades` field carries
+shares. Off (the default), quotes have no trade count, so a configured `entry_liquidity`
+admits no entry.
+
+**Minimum quantity.** The quote validator accepts only instruments whose lot and minimum
+quantity are 1. The new API gives the minimum in each instrument's asset data
+(`trading_info.minimum_quantity`), and some instruments report a larger value. Their
+quotes are refused (`unsupported_currency_settlement_units`), so the bot does not trade
+them on `iolapi`. Whether that value is a lot multiple or a minimum order size is not
+established, so the check stays strict.
+
+**Request budget.** A quote takes two requests (the quote and the order book) where v2
+used one, plus one asset read per symbol. Keep `http_session_budget` and
+`http_management_reserve` at their v2-sized values: an `iolapi` session doubles both. The
+cap of 6 password logins per session also applies to the new login (`/auth/token`);
+token refreshes do not count against it.
+
+**Logs.** httpx logs each request's full URL, and an order lookup on the new API carries
+the order number there. `argbot live` sets the `httpx` and `httpcore` loggers and the IOL
+adapter loggers (`argbot.brokers.iol.auth`, `argbot.brokers.iol.client`,
+`argbot.brokers.iol.iolapi`) to WARNING and disables them, so no URL, token or body
+reaches the log. Fallback logins are still reported on `argbot.brokers.iol.auth_events`.
+
+**Main differences from v2.**
+
+- Every answer is wrapped in `{meta, data, error}`. A list whose `meta.total_count`
+  differs from its rows is refused, because the API documents no pagination.
+- Orders are never replayed. Each one carries an `X-Idempotency-Key` derived from the
+  bot's local order id. A 4xx answer is a rejection, except 408 and 409, which stay
+  unknown outcomes like a 401, a 5xx or a timeout.
+- The access token is renewed while it is still valid, `poll_seconds` plus 180 s before it
+  expires (at most half its life). A refused refresh is followed by one password login.
+- Available cash is read as `available.t0 + t1`, in place of v2's `disponibleOperar`. The
+  code labels this a hypothesis.
+- Charges appear only in the account activities, and they may post after the execution.
+  Until they do, the order is set aside and the bot runs exits only; a later read closes it.
+  A partly filled order still in the book is handled the same way.
+- `order_date` is the order's last change, not its submission, so the check that an
+  execution follows its order is skipped. Times without an offset are Argentine times.
+- Quotes have no nominal volume. Daily bars carry `volume`, and a bar's day is its
+  Argentine date.
+
+**Offline simulator and end-to-end test.** `argbot/brokers/iol/iolapi_simulated.py`
+(`SyntheticNewAPI`) is an offline fake of the new API for `httpx.MockTransport`. It answers
+the login, asset data, quotes, order book, daily bars, balances, positions, operations,
+activities, order placement and cancellation, with invented symbols, prices and order
+numbers. It imitates late charges, lookups by order number, a 409 on a repeated
+idempotency key and instruments with a minimum quantity above 1. It does not imitate
+partial fills or rate limits, and it is not wired to any command.
+`tests/test_iolapi_session.py` uses it for an end-to-end session over the live wiring: the
+account proof, a buy, a fill whose charges post late, and a stop sale. It also checks that,
+for a state with no recent orders, the proof fails without sending any lookup. The other
+`tests/test_iolapi*.py` files cover the client, token refresh, readers, market data,
+trade count, budget and live wiring.
+
+```bash
+pytest tests/test_iolapi_session.py -q
+```
 
 ## Feedback and community
 
