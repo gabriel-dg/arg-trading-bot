@@ -90,7 +90,7 @@ def code(value):
     if not value:
         return None
     allowed = {"running", "stopped", "blocked", "waiting_auth", "TimeoutError", "ConnectTimeout",
-               "ReadTimeout", "IOLAPIError", "IOLAuthError", "IOLAuthNetworkError", "IOLAuthServerError",
+               "ReadTimeout", "IOLAPIError", "IOLApiResponseError", "IOLAuthError", "IOLAuthNetworkError", "IOLAuthServerError",
                "IOLAuthRejectedError", "ValueError", "ExecutionBlocked",
                "BrokerRejected", "managed_quote_missing", "daily_baseline_unavailable",
                "daily_loss_limit", "unresolved_order", "position_discrepancy",

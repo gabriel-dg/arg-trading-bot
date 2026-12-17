@@ -12,6 +12,7 @@ import pytest
 
 from argbot.agents import claude_cli
 from argbot.agents import monitor as m
+from argbot.brokers.iol.iolapi import IOLApiResponseError
 from argbot.execution import ExecutionController
 
 ACCOUNT = "FICTIONAL_ACCOUNT"
@@ -427,6 +428,12 @@ def test_the_kind_of_a_failed_login_reaches_the_monitor():
     for name in ("IOLAuthNetworkError", "IOLAuthServerError", "IOLAuthRejectedError", "IOLAuthError"):
         assert m.code(name) == name
     assert m.code('Token endpoint returned 400: {"error":"invalid_grant"}') == "redacted_diagnostic"
+
+
+def test_an_iolapi_response_error_is_classified_by_its_kind():
+    exc = IOLApiResponseError(422, "POST /orders", error_code="SYNTHETIC", error_message="free text 123")
+    assert m.code(type(exc).__name__) == "IOLApiResponseError"
+    assert m.code(str(exc)) == "redacted_diagnostic"
 
 
 def test_once_runs_with_a_fake_model_and_writes_the_report(tmp_path, recording, enabled):
