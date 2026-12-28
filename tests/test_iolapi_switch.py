@@ -1,10 +1,11 @@
-"""Switching a state's broker_api from v2 to the experimental new API (iolapi).
+"""Switching a state's broker_api from v2 to the new API (iolapi).
 
 The configuration hash ignores broker_api only, so a state that ran on v2 can continue
 on iolapi. `argbot live` allows the change only between sessions with nothing at the
 broker: every order finished, no session of the state started today and no position
 held. It checks this before the clock check, the budget or any request, refuses with the
-failed condition otherwise and records an allowed change.
+failed condition otherwise and records an allowed change. iolapi is the default of a
+configuration, never of a state: without the broker_api key a v2 state is refused.
 
 Offline: httpx.MockTransport, the v2 and new-API simulators, a stub candidate for the
 live wiring. Every symbol, account, order number and amount here is invented.
@@ -25,6 +26,7 @@ from test_operational_candidate import config as candidate_config
 from argbot import live, ntp
 from argbot.brokers.iol.adapter import NoReplayIOLClient
 from argbot.brokers.iol.budget import BudgetTransport, SessionBudget, session_limits
+from argbot.brokers.iol.exceptions import IOLAuthError
 from argbot.brokers.iol.iolapi_simulated import SyntheticNewAPI
 from argbot.brokers.iol.market import IOLMarket
 from argbot.brokers.iol.simulated import SyntheticAPI, SyntheticAuth
@@ -49,9 +51,9 @@ def ledger(state):
     return json.loads((state / "execution-state.json").read_text(encoding="utf-8"))["state"]
 
 
-def ran_on_v2(path, state, **changes):
-    """Gives the prepared state the strategy record of a v2 session (no API recorded, as
-    released states have) built from the config at `path` without broker_api, plus
+def ran_on_v2(path, state, *, recorded=False, **changes):
+    """Gives the prepared state the strategy record of a v2 session (no API recorded, as the
+    first released states have, or with it when `recorded`) built from the config at `path` without broker_api, plus
     `changes` to the ledger. Returns the config.
 
     The config is read as `argbot live` reads it (load_config drops "_" keys such as the
@@ -61,6 +63,8 @@ def ran_on_v2(path, state, **changes):
     data = ledger(state)
     data["strategy"] = {"config_hash": config_hash(without_api(cfg)),
                         "day": trading_day_before(DAY).isoformat()}
+    if recorded:
+        data["strategy"]["broker_api"] = "v2"
     data.update(changes)
     ExecutionController._write(file, data)
     return cfg
@@ -136,7 +140,7 @@ def test_a_v2_state_switches_to_iolapi_and_the_change_is_recorded(tmp_path, monk
     assert data["events"][events]["note"] == event["note"]
     assert data["http_budget"]["total"] == 8000  # then an iolapi session's budget
     warnings = live_messages(caplog, logging.WARNING)
-    assert warnings[0] == live.IOLAPI_EXPERIMENTAL and len(warnings) == 2
+    assert warnings[0] == live.IOLAPI_KNOWN_LIMITS and len(warnings) == 2
     assert "from v2 to iolapi" in warnings[1]
 
 
@@ -169,15 +173,67 @@ def test_the_switch_records_only_a_change(tmp_path):
         assert "strategy" not in controller.state  # a new state: nothing to switch yet
         strategy = {"config_hash": config_hash(cfg), "day": None}
         controller.strategy_checkpoint(strategy, {})
-        live.switch_broker_api(controller, dict(cfg, broker_api="v2"), DAY, now=AT)  # absent means v2
+        live.switch_broker_api(controller, dict(cfg, broker_api="v2"), DAY, now=AT)  # unrecorded means v2
         assert controller.state["strategy"] == strategy
         live.switch_broker_api(controller, dict(cfg, broker_api="iolapi"), DAY, now=AT)
         after = controller.state
         change = {"from": "v2", "to": "iolapi", "at": AT.isoformat()}
         assert after["strategy"] == dict(strategy, broker_api="iolapi", broker_api_changes=[change])
         assert after["events"][-1]["note"] == {"broker_api_change": change}
-        live.switch_broker_api(controller, dict(cfg, broker_api="iolapi"), DAY, now=AT)
-        assert controller.state == after  # already on iolapi: no second record
+        for same in (dict(cfg, broker_api="iolapi"), cfg):  # the key may be left out: iolapi is the default
+            live.switch_broker_api(controller, same, DAY, now=AT)
+            assert controller.state == after  # already on iolapi: no second record
+
+
+HELD = {"positions": {"AAA": {"quantity": 5, "cost": "450"}}}
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+@pytest.mark.parametrize("changes", [
+    {},
+    HELD,
+    {"http_budget": {"day": DAY.isoformat(), "total": 4000, "reserve": 400, "used": 3, "market_data": 2}},
+])
+def test_a_v2_state_without_the_key_is_refused_and_told_how_to_continue(tmp_path, monkeypatch, recorded, changes):
+    path, state, calls = wire(tmp_path, monkeypatch, lambda request: pytest.fail("network"))
+    ran_on_v2(path, state, recorded=recorded, **changes)
+    monkeypatch.setattr(ntp, "measure_clock", lambda *a, **k: pytest.fail("clock read before the switch check"))
+    before = (state / "execution-state.json").read_bytes()
+    with pytest.raises(ExecutionBlocked, match="^broker_api changes from v2 to iolapi, refused: ") as caught:
+        run(path, state)
+    text = str(caught.value)
+    assert "no broker_api key" in text and "Nothing was sent and the state is unchanged." in text
+    assert '"broker_api": "v2" to continue on v2' in text and '"broker_api": "iolapi" to switch' in text
+    assert (state / "execution-state.json").read_bytes() == before
+    assert calls == [] and not (state / "clock.json").exists()
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_writing_v2_in_the_configuration_continues_a_v2_state_that_holds_a_position(tmp_path, monkeypatch, recorded):
+    monkeypatch.setenv("IOL_USERNAME", "fictional-user")
+    monkeypatch.setenv("IOL_PASSWORD", "fictional-pass")
+    seen = []
+
+    def respond(request):
+        seen.append((request.method, request.url.path))
+        return httpx.Response(503, text="unavailable")
+    path, state, _ = wire(tmp_path, monkeypatch, respond, broker_api="v2")
+    ran_on_v2(path, state, recorded=recorded, **HELD)
+    with pytest.raises(IOLAuthError):
+        run(path, state)
+    assert seen == [("POST", "/token")]  # past the switch check, to v2's own login
+    assert "broker_api_changes" not in ledger(state)["strategy"]
+
+
+def test_a_state_on_iolapi_runs_without_the_key(tmp_path, monkeypatch):
+    order = recent_order()
+    path, state, calls = wire(tmp_path, monkeypatch, proof_passes(order), orders=book(order))
+    ran_on_v2(path, state)
+    data = ledger(state)
+    data["strategy"]["broker_api"] = "iolapi"
+    ExecutionController._write(state / "execution-state.json", data)
+    run(path, state)
+    assert calls[-1] == "run_session" and "broker_api_changes" not in ledger(state)["strategy"]
 
 
 # -- a whole state on the simulators: v2, then iolapi on a new day ------------------------

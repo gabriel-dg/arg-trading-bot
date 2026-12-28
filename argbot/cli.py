@@ -95,7 +95,7 @@ def main(argv=None) -> int:
         print(json.dumps(report, indent=2))
     elif args.command == "check-config":
         from argbot.paper_session import load_config
-        from argbot.strategy.candidate import validate_config
+        from argbot.strategy.candidate import config_warnings, validate_config
         cfg = load_config(args.config)
         cfg.setdefault("account_id", None)
         if cfg.get("account_id") is None or cfg.get("assigned_capital") is None:
@@ -103,6 +103,8 @@ def main(argv=None) -> int:
             cfg["account_id"] = cfg["account_id"] or "PLACEHOLDER"
             cfg["assigned_capital"] = cfg["assigned_capital"] or "1"
         validate_config(cfg)
+        for warning in config_warnings(cfg):
+            print(f"Warning: {warning}", file=sys.stderr)
         print(json.dumps({"valid": True, "symbols": len(cfg["universe"])}, indent=2))
     elif args.command == "lab":
         _lab(args)

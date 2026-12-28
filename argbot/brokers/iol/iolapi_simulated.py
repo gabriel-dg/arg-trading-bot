@@ -1,4 +1,4 @@
-"""Offline fake of IOL's new API, for the experimental iolapi adapter and httpx.MockTransport.
+"""Offline fake of IOL's new API, for the iolapi adapter and httpx.MockTransport.
 
 `SyntheticNewAPI.handle` answers the endpoints the adapter reads and writes, in the
 shapes it expects: the login (/auth/token), asset data, quote, depth and daily bars,

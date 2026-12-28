@@ -1,9 +1,8 @@
 """Market input from IOL's new API, translated to the canonical quote and history shapes.
 
-EXPERIMENTAL, like the rest of the iolapi adapter. The broker-neutral validators in
-argbot.market (quote, daily_rows), the candidate and the quote evidence keep working
-unchanged: this module only renames fields the new API returns. It never fills a
-field the API does not give:
+The broker-neutral validators in argbot.market (quote, daily_rows), the candidate and the
+quote evidence are the same as with v2: this module only renames fields the new API
+returns. It never fills a field the API does not give:
 - `laminaMinima` comes from /broker/assets/{symbol} (trading_info.minimum_quantity),
   read once per symbol and process. The quote validator accepts only 1, as with v2.
   Some instruments answer a larger value there; their quotes are refused
