@@ -204,11 +204,15 @@ These live under the `strategy` object.
   `count_trades_from_shares` off, quotes carry no trade count, so a configured
   `entry_liquidity` admits no entry.
 - **Tickers**: BYMA symbols such as local stocks and CEDEARs (`cedears`).
-- **Holidays**: the calendar in `argbot/exchange.py` and `argbot/sessions.py` covers
-  **2026 only** (holidays plus closures announced during the year). Update it by hand
-  every year from BYMA's official calendar, including non-working days set for tourism.
-  Live mode refuses to start on a day outside a reviewed year, so from 1 January 2027 it
-  will not start until the 2027 holidays are added.
+- **Holidays**: the calendar in `argbot/exchange.py` and `argbot/sessions.py` is
+  **reviewed through 18 November 2027** (holidays plus closures announced during the
+  year). Update it by hand every year from BYMA's official calendar: add the closures and
+  then move `REVIEWED_THROUGH` in `argbot/sessions.py`. Add only days without trading.
+  Do not add non-working days set for tourism unless BYMA lists them as closed: on
+  7 December 2026 BYMA traded, without settlement, and a false closure also breaks the next
+  session's price history. After 18 November 2027 live mode, the monitor and the advisor
+  refuse to start, and so does a paper run that goes past it. Extend the calendar before
+  then: if the bot holds positions, their stops are not watched while live mode cannot start.
 - **Data hygiene**: quotes older than `max_quote_age_seconds` or from "the future"
   are rejected; daily history needs 35 valid sessions.
 - **Corporate actions**: live mode reads IOL's unadjusted daily history. A split shows up

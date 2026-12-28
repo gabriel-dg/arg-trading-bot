@@ -33,7 +33,7 @@ from argbot.paper_session import load_config
 from argbot.sessions import trading_day_after, trading_day_before
 from argbot.strategy.candidate import ART, Candidate, config_hash, config_hashes
 
-AT = datetime(2030, 3, 6, 13, 0, tzinfo=timezone.utc)
+AT = datetime(2027, 3, 10, 13, 0, tzinfo=timezone.utc)
 
 
 def old_hash(cfg):
@@ -141,7 +141,7 @@ def test_a_v2_state_switches_to_iolapi_and_the_change_is_recorded(tmp_path, monk
 
 
 @pytest.mark.parametrize("changes,reason", [
-    ({"orders": book(book_order("L1", NUMBERS[0], "2030-03-05T14:00:00+00:00", state="open"))},
+    ({"orders": book(book_order("L1", NUMBERS[0], "2027-03-09T14:00:00+00:00", state="open"))},
      "1 order(s) of the state are not finished"),
     ({"http_budget": {"day": DAY.isoformat(), "total": 4000, "reserve": 400, "used": 3, "market_data": 2}},
      "a session of this state already started today"),

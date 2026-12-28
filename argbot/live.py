@@ -234,7 +234,7 @@ def run_live_iol(config_path: Path, state_dir: Path, *, environ=None, ask=input,
     from argbot.execution import ExecutionBlocked, ExecutionController
     from argbot.ntp import measure_clock
     from argbot.paper_session import load_config
-    from argbot.sessions import is_trading_day, trading_day_before
+    from argbot.sessions import is_trading_day, require_reviewed, trading_day_before
     from argbot.strategy.candidate import ART, Candidate, session_end, validate_config
 
     from argbot.logging_config import configure_live_logging
@@ -250,6 +250,11 @@ def run_live_iol(config_path: Path, state_dir: Path, *, environ=None, ask=input,
         _iolapi()
         user, password = iolapi_credentials(environ)
     day = today or datetime.now(timezone.utc).astimezone(ART).date()
+    # Before the state folder, the clock check and any login.
+    try:
+        require_reviewed(day)
+    except ValueError as exc:
+        raise ExecutionBlocked(str(exc)) from None
     if not is_trading_day(day):
         raise ExecutionBlocked("Not a trading day in the reviewed calendar")
     previous = trading_day_before(day)

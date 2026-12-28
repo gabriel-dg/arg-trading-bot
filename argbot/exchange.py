@@ -1,13 +1,15 @@
 """BCBA market constants and helpers: the holiday calendar, session counting and price ticks.
 
-The holiday list covers 2026 only. Update it every year from BYMA's official calendar.
+The list covers 2026 and 2027. Update it every year from BYMA's official calendar, together
+with REVIEWED_THROUGH in `argbot/sessions.py`. List only days without trading: BYMA may trade
+on a non-working day set for tourism, and a false closure breaks the next session's history.
 """
 
 from __future__ import annotations
 
 from datetime import date, timedelta
 
-# Feriados BCBA 2026 — actualizar cada año
+# Weekday closures. Holidays falling on a weekend may be left out: they change nothing.
 FERIADOS_BCBA: frozenset[date] = frozenset({
     date(2026,  1,  1),   # Año Nuevo
     date(2026,  2, 16),   # Carnaval
@@ -25,6 +27,21 @@ FERIADOS_BCBA: frozenset[date] = frozenset({
     date(2026, 11, 23),   # Día de la Soberanía Nacional (trasladado del 20/vie al lunes 23)
     date(2026, 12,  8),   # Inmaculada Concepción de María
     date(2026, 12, 25),   # Navidad
+    date(2026, 12, 31),   # BYMA: no trading or settlement
+    # 2027. Thursday 25 March (Jueves Santo) trades. The 20 November holiday is undecided
+    # and is not listed: REVIEWED_THROUGH in argbot/sessions.py stops before it.
+    date(2027,  1,  1),   # Año Nuevo
+    date(2027,  2,  8),   # Carnaval
+    date(2027,  2,  9),   # Carnaval
+    date(2027,  3, 24),   # Día de la Memoria
+    date(2027,  3, 26),   # Viernes Santo
+    date(2027,  4,  2),   # Día del Veterano y los Caídos en Malvinas
+    date(2027,  5, 25),   # Revolución de Mayo
+    date(2027,  6, 21),   # Güemes (moved from Thursday 17 June)
+    date(2027,  7,  9),   # Independencia
+    date(2027,  8, 16),   # Paso a la Inmortalidad del Gral. San Martín (moved from Tuesday 17)
+    date(2027, 10, 11),   # Día del Respeto a la Diversidad Cultural (moved from Tuesday 12)
+    date(2027, 12,  8),   # Inmaculada Concepción de María (after REVIEWED_THROUGH)
 })
 
 

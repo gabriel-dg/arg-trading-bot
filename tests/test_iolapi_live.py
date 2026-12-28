@@ -34,7 +34,7 @@ from argbot.market import quote as validate_quote
 from argbot.strategy import candidate
 from argbot.strategy.candidate import validate_config
 
-DAY = date(2030, 3, 6)  # a Wednesday: the session the stub candidate is admitted to
+DAY = date(2027, 3, 10)  # a Wednesday of the reviewed calendar: the session the stub candidate is admitted to
 ENV = {"LIVE_TRADING": "true", "IOL_USERNAME": "fictional-user", "IOL_PASSWORD": "fictional-pass"}
 BALANCES = "/broker/accounts/AR/balances"
 POSITIONS = "/broker/accounts/AR/positions"
