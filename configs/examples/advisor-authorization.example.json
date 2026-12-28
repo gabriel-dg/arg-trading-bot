@@ -1,10 +1,10 @@
 {
-  "_note": "Per-session consent for the shadow advisor. Copy to configs/local/, fill every field and set real_data_approved to true only for the session you approve. policy_sha256 is the SHA-256 of the exact policy file you pass with --policy.",
+  "_note": "Per-session consent for the shadow advisor. Copy to configs/local/, fill every field and set real_data_approved to true only for the session you approve. policy_sha256 is the SHA-256 of the exact policy file you pass with --policy, and model must be the one in that policy.",
   "session": "YYYY-MM-DD",
   "scope": "named_derived_ratios_v3",
   "real_data_approved": false,
   "operator_reference": "",
   "policy_sha256": "",
-  "model": "claude-sonnet-5-5",
+  "model": "claude-sonnet-5-6",
   "max_calls_per_session": 3
 }

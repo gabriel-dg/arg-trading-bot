@@ -393,10 +393,11 @@ It needs two things, both off by default:
 2. The advisor itself. Install Claude Code and sign in, so `claude` is on your PATH (it runs
    on your own Claude Code login and plan). Copy `configs/examples/advisor.example.json` to
    `configs/local/advisor.json` and set `"enabled": true`. The other values are the reviewed
-   policy (model `claude-sonnet-5-5`, effort `medium`, `shadow_only`, at most 3 calls per
+   policy (model `claude-sonnet-5-6`, effort `medium`, `shadow_only`, at most 3 calls per
    session, one per entry window, 300 s timeout, a batch older than 120 s is skipped,
    `orders_enabled: false`); `allowed_domains`, `aggregator_domains` and the optional reading
    pages (`context_url` and `symbol_url_template`, both empty by default) may be edited.
+   `model` may also be `claude-sonnet-5-5`, the previous reviewed model; no other is accepted.
    The entry windows are your strategy's own: at most 3, and the session must end by 18:00.
 
 Every session also needs your explicit consent: copy
@@ -409,6 +410,10 @@ python -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read(
 argbot advisor --state-dir state/live --config configs/local/my.json \
   --policy configs/local/advisor.json --authorization configs/local/advisor-authorization.json
 ```
+
+`model` in the authorization must be the one in the policy. Both files must be UTF-8; a
+leading BOM, which Windows PowerShell 5.1 adds, is accepted. The hash covers the exact bytes
+of the policy file, BOM included, so compute it again after every save.
 
 `--authorization` is mandatory. Start the advisor after the bot's first cycle of the day:
 it refuses to start unless the state is today's, the heartbeat is fresh and the last
