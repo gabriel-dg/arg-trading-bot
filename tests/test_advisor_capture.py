@@ -176,5 +176,9 @@ def test_paper_run_with_capture_on_keeps_the_batch_local(tmp_path):
     path.write_text(json.dumps(cfg), encoding="utf-8")
     run_paper_session(path, tmp_path / "run", days=1)
     state = json.loads((tmp_path / "run" / "execution-state.json").read_text(encoding="utf-8"))["state"]
-    assert "advisor_batch" in state["strategy"]
+    batch = state["strategy"]["advisor_batch"]
+    # Derived ratios only: the raw quote values stay in the state's own quotes.
+    assert batch["candidates"] and all(
+        set(row) == {"symbol", "source_at", "drawdown_fraction", "day_range_fraction", "price_to_vwap",
+                     "spread_fraction"} for row in batch["candidates"])
     assert "advisor_batch" in advisor_rows(tmp_path / "run")

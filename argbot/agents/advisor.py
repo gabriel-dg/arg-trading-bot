@@ -6,8 +6,9 @@ Two contracts:
   features and timestamps, no symbols. The local capture (argbot.agents.advisor_feed)
   reuses its strict checks; `argbot advisor-demo` runs it against a fictional answer.
   Nothing in v1 calls a model.
-- v2, named (`prepare_named_request`, `validate_named_response`): symbols and public
-  market data, never account data. Only the optional runner
+- v3, named (`prepare_named_request`, `validate_named_response`): symbols, the source
+  time, the mechanical signal and four derived ratios. Never raw broker quote values
+  (v2 sent them) and never account data. Only the optional runner
   (argbot.agents.advisor_runner) sends it, and only with a per-session authorization.
 
 Both are shadow only: an opinion or verdict is recorded for later evaluation and never
@@ -105,18 +106,16 @@ def demo(output, *, now):
 
 # --------------------------------------------------------------------------
 # Named contract: the advisor complements the mechanical rule with public
-# information the rule does not see. Symbols and public market data may leave;
-# account data never does (positions, quantities, cash, PnL, identity).
+# information the rule does not see. Symbols and four derived ratios may leave; raw
+# broker quote values (prices, traded amount, trade count) and account data
+# (positions, quantities, cash, PnL, identity) never do.
 # Shadow only: verdicts are recorded for later evaluation, never acted upon.
 
-EGRESS_SCOPE_NAMED = "named_public_market_data_v2"
-# Broker quote field -> name sent. Only numbers are copied (see advisor_runner.named_rows).
-PUBLIC_QUOTE_FIELDS = {"ultimoPrecio": "last_price", "cierreAnterior": "previous_close",
-                       "variacion": "day_change_pct", "apertura": "open", "maximo": "day_high",
-                       "minimo": "day_low", "montoOperado": "traded_amount",
-                       "cantidadOperaciones": "trades"}
-NAMED_REQUIRED = FEATURES | {"symbol", "source_at", "mechanical_signal"}
-NAMED_FIELDS = NAMED_REQUIRED | set(PUBLIC_QUOTE_FIELDS.values())
+# The scope names what the operator consents to send, so a policy or authorization
+# written for the v2 scope (which included raw quote values) is refused.
+EGRESS_SCOPE_NAMED = "named_derived_ratios_v3"
+NAMED_REQUEST_SCHEMA = 3
+NAMED_FIELDS = FEATURES | {"symbol", "source_at", "mechanical_signal"}
 VERDICTS = ("ok", "veto", "sin_datos")
 CONFIDENCE = ("baja", "media", "alta")
 # A graded view of every candidate, so a later evaluation can tell whether the
@@ -206,7 +205,7 @@ def _finite(value):
 
 
 def prepare_named_request(candidates, *, now, authorization):
-    """Explicit field whitelist, fail closed. Anything not listed never leaves."""
+    """Exact field set, fail closed: a missing or extra field refuses the whole request."""
     if (not authorization or authorization.get("scope") != EGRESS_SCOPE_NAMED
             or authorization.get("real_data_approved") is not True
             or not authorization.get("operator_reference")):
@@ -215,7 +214,7 @@ def prepare_named_request(candidates, *, now, authorization):
         raise ValueError("Invalid candidate set")
     admitted = []
     for row in candidates:
-        if not isinstance(row, dict) or not NAMED_REQUIRED <= set(row) <= NAMED_FIELDS:
+        if not isinstance(row, dict) or set(row) != NAMED_FIELDS:
             raise ValueError("Unexpected advisor input fields")
         symbol = row["symbol"]
         if not isinstance(symbol, str) or not symbol.isalnum() or symbol != symbol.upper() or len(symbol) > 10:
@@ -225,18 +224,15 @@ def prepare_named_request(candidates, *, now, authorization):
             raise ValueError("Advisor source is stale or future")
         if row["mechanical_signal"] not in ("candidate", "not_selected"):
             raise ValueError("Invalid mechanical signal")
-        numbers = {k: v for k, v in row.items() if k not in ("symbol", "source_at", "mechanical_signal")}
-        if any(not _finite(v) for v in numbers.values()):
-            raise ValueError("Invalid market data")
+        if any(not _finite(row[k]) for k in FEATURES):
+            raise ValueError("Invalid normalized features")
         if not (-1 <= row["drawdown_fraction"] <= 0 and 0 <= row["day_range_fraction"] <= 1
                 and 0 < row["price_to_vwap"] <= 10 and 0 <= row["spread_fraction"] <= 1):
             raise ValueError("Features outside contract")
-        if any(numbers[k] < 0 for k in numbers if k not in FEATURES and k != "day_change_pct"):
-            raise ValueError("Invalid market data")
         admitted.append(dict(sorted(row.items()), source_at=source.isoformat()))
     if len({r["symbol"] for r in admitted}) != len(admitted):
         raise ValueError("Repeated candidate")
-    return dict(schema=2, mode="shadow_named", request_id=uuid.uuid4().hex,
+    return dict(schema=NAMED_REQUEST_SCHEMA, mode="shadow_named", request_id=uuid.uuid4().hex,
                 requested_at=now.isoformat(), candidates=admitted)
 
 

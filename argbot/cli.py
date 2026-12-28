@@ -79,7 +79,7 @@ def main(argv=None) -> int:
     demo.add_argument("--output", type=Path, required=True, help="New folder for request, fixture and result")
 
     adv = sub.add_parser("advisor", help="Optional shadow advisor: off by default, never sends orders, "
-                                         "sends symbols and public market data to the Claude Code CLI")
+                                         "sends symbols and derived ratios (no raw quotes) to the Claude Code CLI")
     adv.add_argument("--state-dir", type=Path, required=True, help="Folder containing execution-state.json")
     adv.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="The strategy config the bot runs with")
     adv.add_argument("--policy", type=Path, default=None,

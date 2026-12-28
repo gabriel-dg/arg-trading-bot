@@ -434,33 +434,40 @@ la vez. `argbot advisor-demo --output <carpeta nueva>` prueba el contrato anóni
 una respuesta ficticia, sin modelo y sin red.
 
 **Qué lee.** Lee `execution-state.json` entero para verificar su checksum, la cuenta y la
-rueda, y después usa solo el lote de entradas (`advisor_batch`), las cotizaciones
-registradas (`quotes`) y los campos de vida (día de la rueda, estado, latido, último ciclo,
-resultado y hora de la última conciliación). Nunca usa las posiciones, el efectivo ni las
-órdenes, y nunca abre la auditoría privada de ciclos.
+rueda, y después usa solo el lote de entradas (`advisor_batch`) y los campos de vida (día de
+la rueda, estado, latido, último ciclo, resultado y hora de la última conciliación). Nunca
+usa las cotizaciones registradas, las posiciones, el efectivo ni las órdenes, y nunca abre
+la auditoría privada de ciclos.
 
 **Qué sale de tu computadora.** Solo si está prendido y autorizado, como máximo una vez por
 ventana de entrada, va un prompt a Anthropic a través de Claude Code CLI: instrucciones
 fijas, la lista de sitios permitidos, una descripción fija de los campos y un pedido JSON
-con exactamente estas claves: `schema`, `mode`, `request_id`, `requested_at` y `candidates`,
-donde cada candidato tiene `symbol`, `source_at`, `mechanical_signal` (`candidate` o
-`not_selected`), `drawdown_fraction`, `day_range_fraction`, `price_to_vwap`,
-`spread_fraction` y, si la cotización registrada los trae como números, `last_price`,
-`previous_close`, `day_change_pct`, `open`, `day_high`, `day_low`, `traded_amount` y
-`trades`. Cualquier otra cosa se rechaza antes de la consulta: nunca el id de cuenta,
-credenciales, cantidades, posiciones, efectivo, retenciones, patrimonio, órdenes, puntas ni
-resultados. Los umbrales de tu estrategia no están en el prompt. El modelo puede hacer
-búsquedas web (sus consultas, que suelen incluir los símbolos, van al proveedor de
-búsqueda) y leer páginas, pero solo de los sitios permitidos. Si definís `context_url` y
+con exactamente estas claves: `schema` (3), `mode`, `request_id`, `requested_at` y
+`candidates`, donde cada candidato tiene exactamente `symbol`, `source_at` (la hora de la
+cotización), `mechanical_signal` (`candidate` o `not_selected`) y cuatro ratios derivados:
+`drawdown_fraction`, `day_range_fraction`, `price_to_vwap` y `spread_fraction`.
+
+**Qué no sale.** No se envía ningún valor crudo de las cotizaciones del broker: ni el último
+precio, ni el cierre anterior, la variación del día, la apertura, el máximo, el mínimo, el
+monto operado, la cantidad de operaciones o las puntas. Tampoco el id de cuenta,
+credenciales, cantidades, posiciones, efectivo, retenciones, patrimonio, órdenes ni
+resultados. Si falta o sobra un campo, se rechaza el pedido entero antes de la consulta. Los
+umbrales de tu estrategia no están en el prompt. Las versiones anteriores sí enviaban los
+primeros ocho de esos valores de cotización, con el alcance `named_public_market_data_v2`.
+Ahora el alcance es `named_derived_ratios_v3`, y se rechaza una política o una autorización
+con el anterior: volvé a copiar las dos desde `configs/examples/`.
+
+**Lecturas web y términos.** El modelo puede hacer búsquedas web (sus consultas, que suelen
+incluir los símbolos, van al proveedor de búsqueda) y leer páginas, pero solo de los sitios permitidos. Si definís `context_url` y
 `symbol_url_template` (las dos vacías en el ejemplo), el prompt también nombra esas URLs
 https exactas y le dice al modelo que lea la página de contexto del día y una página de
 perfil por cada candidato; cada host tiene que estar ya en `allowed_domains`, y la plantilla
 tiene que contener `{symbol}` una sola vez, no en el host. Si quedan vacías, solo se le pide
 que elija páginas de sitios permitidos. Por eso los símbolos que
 operás quedan visibles para Anthropic y, por las búsquedas y por las páginas que lee (con `symbol_url_template`, una URL por símbolo candidato en ese sitio), para terceros. Lo que envíes se
-procesa según tus propios términos con Anthropic. En modo live los campos de cotización
-vienen de la API de tu broker: revisá sus términos de datos de mercado antes de enviar sus
-cotizaciones a un tercero.
+procesa según tus propios términos con Anthropic. En modo live los cuatro ratios y
+`source_at` siguen derivando de las cotizaciones de tu broker: revisá sus términos de datos
+de mercado antes de enviar datos derivados a un tercero.
 
 **Cómo se acota al modelo.** Igual que en el monitor, la CLI corre desde una carpeta
 temporal vacía, sin servidores MCP, configuración, comandos de barra ni sesión guardada, y
@@ -620,9 +627,8 @@ nueva, que arranca con el control de identidad de solo lectura con v2.
 **Cantidad de operaciones.** Las cotizaciones de la API nueva no traen cantidad de
 operaciones. Con `"count_trades_from_shares": true` (solo con `iolapi`), las acciones
 negociadas (`volume.shares`) se copian en `cantidadOperaciones`. Entonces
-`entry_liquidity` mide acciones por minuto en lugar de operaciones por minuto, y el campo
-`trades` del asesor lleva acciones. Apagada (por defecto), las cotizaciones no traen
-cantidad de operaciones, así que un `entry_liquidity` configurado no admite ninguna entrada.
+`entry_liquidity` mide acciones por minuto en lugar de operaciones por minuto. Apagada
+(por defecto), las cotizaciones no traen cantidad de operaciones, así que un `entry_liquidity` configurado no admite ninguna entrada.
 Esa combinación es válida, pero `argbot live` (al arrancar) y `argbot check-config` la
 advierten. `min_trades_per_minute` acepta como máximo 1000 por minuto en los dos casos. Ese
 tope se pensó para operaciones: cuando se cuentan acciones, 1000 acciones por minuto puede ser

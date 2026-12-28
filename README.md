@@ -417,32 +417,40 @@ reconciliation held. It stops at 18:05 ART. Only one advisor per account runs at
 fictional answer, with no model and no network.
 
 **What it reads.** It reads `execution-state.json` whole to verify its checksum, account
-and session, and then uses only the entry batch (`advisor_batch`), the recorded quotes
-(`quotes`) and the liveness fields (session day, status, heartbeat, last cycle, last
-reconciliation result and time). It never uses positions, cash or orders, and never opens
-the private cycle audit.
+and session, and then uses only the entry batch (`advisor_batch`) and the liveness fields
+(session day, status, heartbeat, last cycle, last reconciliation result and time). It never
+uses the recorded quotes, positions, cash or orders, and never opens the private cycle
+audit.
 
 **What leaves your computer.** Only when enabled and authorized, at most once per entry
 window, one prompt goes to Anthropic through the Claude Code CLI: fixed instructions, the
 list of allowed sites, a fixed description of the fields, and a JSON request with exactly
-these keys: `schema`, `mode`, `request_id`, `requested_at` and `candidates`, where each
-candidate has `symbol`, `source_at`, `mechanical_signal` (`candidate` or `not_selected`),
-`drawdown_fraction`, `day_range_fraction`, `price_to_vwap`, `spread_fraction` and, when
-the recorded quote has them as numbers, `last_price`, `previous_close`, `day_change_pct`,
-`open`, `day_high`, `day_low`, `traded_amount` and `trades`. Anything else is refused
-before the call: never the account id, credentials, quantities, positions, cash, holds,
-equity, orders, bid/ask or PnL. Your strategy thresholds are not in the prompt. The model
-may run web searches (their queries, which usually include the symbols, go to the search
-provider) and read pages, but only from the allowed sites. If you set `context_url` and
+these keys: `schema` (3), `mode`, `request_id`, `requested_at` and `candidates`, where each
+candidate has exactly `symbol`, `source_at` (the quote's time), `mechanical_signal`
+(`candidate` or `not_selected`) and four derived ratios: `drawdown_fraction`,
+`day_range_fraction`, `price_to_vwap` and `spread_fraction`.
+
+**What does not leave.** No raw broker quote value is sent: not the last price, previous
+close, day change, open, day high, day low, traded amount, number of trades or bid/ask. Nor
+are the account id, credentials, quantities, positions, cash, holds, equity, orders or PnL.
+A missing or extra field refuses the whole request before the call. Your strategy
+thresholds are not in the prompt. Earlier versions did send the first eight of those quote
+values, under the scope `named_public_market_data_v2`. The scope is now
+`named_derived_ratios_v3`, and a policy or authorization file with the old one is refused:
+copy both again from `configs/examples/`.
+
+**Web reads and terms.** The model may run web searches (their queries, which usually
+include the symbols, go to the search provider) and read pages, but only from the allowed
+sites. If you set `context_url` and
 `symbol_url_template` (both empty in the example), the prompt also names those exact https
 URLs and tells the model to fetch the day's context page and one profile page per candidate
 symbol; each host must already be in `allowed_domains`, and the template must contain
 `{symbol}` once, not in the host. When they are empty, the model is only told to pick
 allowed pages itself. The symbols you trade therefore
 become visible to Anthropic and, through the searches and the pages it reads (with `symbol_url_template`, one URL per candidate symbol on that site), to third parties. What you send is
-processed under your own terms with Anthropic. In live mode the quote fields come from
-your broker's API: check your broker's market-data terms before sending its quotes to a
-third party.
+processed under your own terms with Anthropic. In live mode the four ratios and `source_at`
+are still derived from your broker's quotes: check your broker's market-data terms before
+sending derived data to a third party.
 
 **How the model is boxed in.** As with the monitor, the CLI runs from an empty temporary
 folder, with no MCP servers, settings, slash commands or saved session, and a short
@@ -593,9 +601,8 @@ identity check.
 **Trade count.** The new API's quotes have no trade count. With
 `"count_trades_from_shares": true` (only on `iolapi`), the shares traded
 (`volume.shares`) are copied into `cantidadOperaciones`. `entry_liquidity` then measures
-shares per minute instead of trades per minute, and the advisor's `trades` field carries
-shares. Off (the default), quotes have no trade count, so a configured `entry_liquidity`
-admits no entry. That combination is valid, but `argbot live` (at startup) and
+shares per minute instead of trades per minute. Off (the default), quotes have no trade
+count, so a configured `entry_liquidity` admits no entry. That combination is valid, but `argbot live` (at startup) and
 `argbot check-config` warn about it. `min_trades_per_minute` accepts at most 1000 per minute
 in both cases. That cap was set for trades: when shares are counted, 1000 shares per minute
 may be too low to filter out thin trading.
