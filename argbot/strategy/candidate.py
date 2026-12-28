@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from argbot.strategy.rules import RuleEngine, StrategyConfig
 from argbot.strategy.daily import DailyIndicators
-from argbot.brokers.iol.budget import PASSWORD_GRANT_LIMIT
+from argbot.brokers.iol.budget import DEFAULT_BROKER_API, PASSWORD_GRANT_LIMIT
 from argbot.execution import QUOTE_EXPIRED, ExecutionBlocked, TERMINAL, instant, money
 from argbot.market import quote
 from argbot.strategy.vwap import update_vwap, value as vwap_value
@@ -52,8 +52,8 @@ MAX_BROKER_REJECTIONS_PER_WINDOW = 2
 # BUY_CANCEL_BEFORE_END before the end every unfilled BUY is cancelled, so the next rounds
 # confirm it before the stop. Stop sales keep working until the end.
 SESSION_ENDS = ('17:00', '18:00')
-# One whole broker API per session: v2 (the default, also when the key is absent) or
-# the experimental new API, iolapi.
+# One whole broker API per session: iolapi, IOL's new API (DEFAULT_BROKER_API, also when
+# the key is absent), or v2, the legacy one.
 BROKER_APIS = ('v2', 'iolapi')
 BUY_CANCEL_BEFORE_END = timedelta(minutes=15)
 LATE_START_BEFORE_CUTOFF = timedelta(minutes=5)
@@ -213,7 +213,7 @@ def validate_config(config):
     for key, value in (('quote_timeout_seconds',5),('opportunity_scan_seconds',20)):
         if key in config and (type(config[key]) is not int or config[key]!=value):
             raise ValueError('Unsupported bounded IO policy: '+key)
-    if config.get('broker_api', 'v2') not in BROKER_APIS:
+    if config.get('broker_api', DEFAULT_BROKER_API) not in BROKER_APIS:
         raise ValueError('Unsupported broker API')
     # The new API has no trade count. With this option its volume.shares (shares, not
     # trades) stands in for it in the entry liquidity rule. Absent means off: no count,
@@ -221,7 +221,7 @@ def validate_config(config):
     shares = config.get('count_trades_from_shares', False)
     if type(shares) is not bool:
         raise ValueError('Unsupported trade count source')
-    if shares and config.get('broker_api', 'v2') != 'iolapi':
+    if shares and config.get('broker_api', DEFAULT_BROKER_API) != 'iolapi':
         raise ValueError('Trade count from volume.shares needs the new API')
     end = config.get('session_end')
     if end is not None and end not in SESSION_ENDS:
@@ -257,6 +257,19 @@ def validate_config(config):
     if advisor is not None and (not isinstance(advisor, dict) or set(advisor) - {'capture_enabled'}
                                 or type(advisor.get('capture_enabled', False)) is not bool):
         raise ValueError('Invalid advisor block: only a true/false capture_enabled is supported')
+
+
+def config_warnings(config):
+    """Warnings about a valid configuration, for `argbot live` and `argbot check-config`.
+
+    Not errors: paper mode shares validate_config and does not use broker_api."""
+    if (config.get('entry_liquidity') and config.get('broker_api', DEFAULT_BROKER_API) == 'iolapi'
+            and not config.get('count_trades_from_shares', False)):
+        return ["entry_liquidity is set, but IOL's new API (iolapi) gives no trade count and "
+                "count_trades_from_shares is off: `argbot live` will admit NO entry. Remove entry_liquidity, set "
+                "count_trades_from_shares to true (min_trades_per_minute then counts shares) or use "
+                "broker_api 'v2'. The first two need a new state folder."]
+    return []
 
 
 def advisor_capture(config):
@@ -320,7 +333,8 @@ class Candidate:
             raise ValueError('Migration configuration changed; prepare a reviewed migration')
         if self.runtime['config_hash'] not in config_hashes(config):
             raise ValueError('Configuration changed; explicit migration required')
-        # A live session records the API it uses (absent means v2). A different API
+        # A live session records the API it uses. Absent means v2 here, whatever the
+        # configuration default is: only v2 sessions ran unrecorded. A different API
         # than the state's needs the switch `argbot live` checks and records before
         # the session; a new state has no API yet.
         if broker_api is not None:

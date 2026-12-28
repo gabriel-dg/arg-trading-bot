@@ -15,13 +15,16 @@ from argbot.execution import ExecutionBlocked, RequestNotSent
 PASSWORD_GRANT_LIMIT = 6
 # v2 logs in at /token with a form; the new API (iolapi) at /auth/token with JSON.
 LOGIN_PATHS = frozenset({'/token', '/auth/token'})
+# The IOL API of a configuration without a broker_api key. This is a configuration default
+# only: a STATE without a recorded API ran on v2 (see argbot.live.switch_broker_api).
+DEFAULT_BROKER_API = 'iolapi'
 # The new API needs a quote read and a book read where v2 answered one Cotizacion.
 IOLAPI_REQUEST_FACTOR = 2
 
 
 def session_limits(cfg):
     """(total, reserve): the configured v2-sized budget, scaled for the session's API."""
-    factor = IOLAPI_REQUEST_FACTOR if cfg.get('broker_api','v2') == 'iolapi' else 1
+    factor = IOLAPI_REQUEST_FACTOR if cfg.get('broker_api',DEFAULT_BROKER_API) == 'iolapi' else 1
     return cfg['http_session_budget']*factor, cfg['http_management_reserve']*factor
 
 

@@ -59,8 +59,8 @@ argbot/
   brokers/
     base.py        Broker + MarketData protocols, OrderView, AccountView
     paper.py       SyntheticExchange, PaperBroker, PaperMarket (default)
-    iol/           IOL adapter: auth, client, order/account readers, market data, budget (v2, the default);
-                   iolapi*.py, the experimental adapter for IOL's new API, with an offline simulator
+    iol/           IOL adapter: auth, client, order/account readers, market data, budget (v2, legacy);
+                   iolapi*.py, the default adapter, for IOL's new API, with an offline simulator
   execution.py     durable order ledger, reconciliation before every send, never replays
   strategy/
     rules.py       pure entry and stop rules (the example strategy)
@@ -127,7 +127,7 @@ Config keys are in Spanish where they come from the original trading vocabulary;
 | `schema` | schema version | Must be `1`. Identifies this configuration shape. |
 | `status` | publication status | The example is `candidate_not_authorized_for_live`. `synthetic` is also accepted (paper mode sets it). |
 | `broker_order_timezone` | broker order timezone | Timezone used to interpret naive timestamps on broker order details. Only `America/Argentina/Buenos_Aires` is accepted. |
-| `account_id` | account identity | Must match the identity the broker adapter reports, and keys the account lease. `null` in the example; required for live, filled by paper mode. |
+| `account_id` | account identity | Must be the identity of your account, and keys the account lease. How it is checked depends on the API (see [IOL's new API](#iols-new-api)). `null` in the example; required for live, filled by paper mode. |
 | `external_positions` | external positions | Optional. Holdings in the account that the bot does not manage (`{"SYMBOL": quantity}`), so reconciliation accepts them. Read when the state folder is created. |
 | `assigned_capital` | assigned capital | Capital used as the base for sizing and the exposure cap. `null` in the example; required for live, filled by paper mode. |
 | `fee_reserve` | fee reserve | Fraction reserved on every buy for commission, market fees and VAT. Set it to your broker's real total cost. |
@@ -143,10 +143,10 @@ Config keys are in Spanish where they come from the original trading vocabulary;
 | `managed_quote_age_seconds` | managed quote age | Looser age limit when managing open positions (stops). Must sit between `max_quote_age_seconds` and `poll_seconds`. |
 | `max_spread_pct` | maximum spread | Wide spreads block entries, never exits. |
 | `max_scale_change_pct` | maximum scale change | If the last price differs from the previous close by more than this, the quote is treated as a possible unadjusted split. |
-| `http_session_budget` | HTTP session budget | Maximum HTTP requests per session, including reads, writes and authentication. |
-| `http_management_reserve` | HTTP management reserve | Part of that budget held back so ordinary market-data requests stop first, leaving room for orders, account reads and priority quotes. |
-| `broker_api` | broker API | Optional. The IOL API that `argbot live` uses for the whole session: `v2` (the default, also when absent) or `iolapi`, the experimental adapter for IOL's new API (see [IOL's new API (experimental)](#iols-new-api-experimental)). Any other value is refused. Paper mode does not use it. It is the only key the configuration hash ignores, so an existing state can change it, but only between sessions with no open order and no position (see [IOL's new API (experimental)](#iols-new-api-experimental)). |
-| `count_trades_from_shares` | trade count from shares | Optional, off unless `true`, and accepted only with `"broker_api": "iolapi"`. The new API gives no trade count; with this on, shares traded stand in for it. Unlike `broker_api`, it is part of the configuration hash: adding the key, even as `false`, or changing it needs a new state folder. |
+| `http_session_budget` | HTTP session budget | Maximum HTTP requests per session, including reads, writes and authentication. Sized for v2: an `iolapi` session doubles it. |
+| `http_management_reserve` | HTTP management reserve | Part of that budget held back so ordinary market-data requests stop first, leaving room for orders, account reads and priority quotes. Doubled on `iolapi` too. |
+| `broker_api` | broker API | Optional. The IOL API that `argbot live` uses for the whole session: `iolapi`, IOL's new API (the default, also when absent), or `v2`, the legacy one (see [IOL's new API](#iols-new-api)). Any other value is refused. Paper mode does not use it. It is the only key the configuration hash ignores, so an existing state can change it, but only between sessions with no open order and no position, and only with the key written explicitly: a state that ran on v2 does not start while the key is absent (see [IOL's new API](#iols-new-api)). |
+| `count_trades_from_shares` | trade count from shares | Optional, off unless `true`, and accepted only on `iolapi` (refused with `"broker_api": "v2"`). The new API gives no trade count; with this on, shares traded stand in for it. Unlike `broker_api`, it is part of the configuration hash: adding the key, even as `false`, or changing it needs a new state folder. |
 | `advisor.capture_enabled` | advisor capture | Optional, off unless `true`. At each entry window the bot also writes a batch into its own state file for an optional shadow advisor: the candidate symbols with four features each (drawdown, day range, price to VWAP, spread), plus the excluded and rule-selected symbols; no account data. No network, no model, no change to orders. Adding the block, even as `false`, changes the configuration hash, so set it when the state folder is created. |
 
 ### Strategy keys
@@ -200,9 +200,10 @@ These live under the `strategy` object.
   quantity is not 1 are rejected the same way.
 - **Liquidity**: wide spreads (`max_spread_pct`) and thin trading
   (`entry_liquidity`, trades per minute) block entries, never exits. `entry_liquidity` is
-  optional and is not set in the example configuration. On `iolapi` with
+  optional and is not set in the example configuration. On `iolapi` (the default) with
   `count_trades_from_shares` off, quotes carry no trade count, so a configured
-  `entry_liquidity` admits no entry.
+  `entry_liquidity` admits no entry; `argbot live` and `argbot check-config` warn about it.
+  Its `min_trades_per_minute` accepts at most 1000.
 - **Tickers**: BYMA symbols such as local stocks and CEDEARs (`cedears`).
 - **Holidays**: the calendar in `argbot/exchange.py` and `argbot/sessions.py` is
   **reviewed through 18 November 2027** (holidays plus closures announced during the
@@ -215,8 +216,9 @@ These live under the `strategy` object.
   then: if the bot holds positions, their stops are not watched while live mode cannot start.
 - **Data hygiene**: quotes older than `max_quote_age_seconds` or from "the future"
   are rejected; daily history needs 35 valid sessions.
-- **Corporate actions**: live mode reads IOL's unadjusted daily history. A split shows up
-  as a jump between the quote and the last close (`max_scale_change_pct`); it is
+- **Corporate actions**: v2 is asked for unadjusted daily history. On `iolapi` the request
+  does not say, and whether its history is adjusted has not been confirmed. With unadjusted
+  history, a split shows up as a jump between the quote and the last close (`max_scale_change_pct`); it is
   **detected and blocked, not adjusted**: that symbol's quotes are rejected, so it gets no
   entries and its stop is not evaluated on the inconsistent price. Cash dividends and
   CEDEAR ratio changes are not adjusted either and can distort the drawdown, the ATR and
@@ -468,18 +470,19 @@ Live mode is off unless you deliberately turn it on, and it is your responsibili
 1. Copy `configs/examples/strategy.example.json` to `configs/local/` (gitignored), set
    your own universe, `assigned_capital` and every parameter.
 2. Set `account_id` to the identity the IOL adapter reports for your account:
-   `IOL:inversion_Argentina_Pesos:<your IOL account number>`. If it does not match,
-   `argbot live` stops before sending anything and says so. The experimental `iolapi`
-   adapter keeps this same value but cannot read it from the broker (see
-   [IOL's new API (experimental)](#iols-new-api-experimental)).
+   `IOL:inversion_Argentina_Pesos:<your IOL account number>`. The default `iolapi`
+   adapter cannot read it from the new API, so the session proves the account in another
+   way, which for a new state folder is one read-only check against v2 (see
+   [IOL's new API](#iols-new-api)). If the account is not confirmed, `argbot live` stops
+   before sending any order and says so.
 3. If the account holds securities the bot must not manage, list them in
    `external_positions` (`{"SYMBOL": quantity}`); otherwise reconciliation fails. It is
    read only when the state folder is created.
 4. Put `IOL_USERNAME` and `IOL_PASSWORD` in the process environment (for example with
    `export` or `$env:`). The bot reads those variables itself; it does not load a `.env`
-   file. With v2, tokens stay in memory only, unless you pass `token_path` to `IOLAuth` (a
-   plaintext JSON cache; on Windows, `chmod 0600` has no effect). The `iolapi` adapter
-   uses the same two variables and keeps its tokens in memory only. Live mode always uses
+   file. Both APIs use the same two variables. The `iolapi` adapter keeps its tokens in
+   memory only, and so does v2 unless you pass `token_path` to `IOLAuth` (a plaintext JSON
+   cache; on Windows, `chmod 0600` has no effect). Live mode always uses
    IOL's production API; this project has no sandbox mode.
 5. Start it and type the confirmation phrase when asked. Without both, nothing is sent.
 
@@ -500,22 +503,35 @@ optional `argbot monitor` can report a stale one, but nothing restarts the bot).
 computer or the connection stops, open positions have no stop until the bot runs again.
 Watch it yourself.
 
-## IOL's new API (experimental)
+## IOL's new API
 
-`argbot/brokers/iol/` holds two adapters. v2 (`/api/v2`, login at `/token`) is the
-default and the one the steps above describe. `iolapi` (`iolapi.py`, `iolapi_readers.py`
-and `iolapi_market.py`) talks to IOL's newer API (`api.iolinversiones.com`, login at
-`/auth/token`). It is **experimental**: it is published to be read and tested offline, and
-it cannot always confirm the account without v2, as described below. Keep v2 for live use.
+`argbot/brokers/iol/` holds two adapters. `iolapi` (`iolapi.py`, `iolapi_readers.py` and
+`iolapi_market.py`) talks to IOL's new API (`api.iolinversiones.com`, login at
+`/auth/token`) and is the **default**. v2 (`/api/v2`, login at `/token`) is the **legacy**
+option.
 
-**Turning it on.** Set `"broker_api": "iolapi"` in the strategy config (see Operating
-keys). An existing state folder changes API only as described in "Switching a state from
-v2 to iolapi" below. Credentials come from `IOL_USERNAME` and
+**Known limits of `iolapi`.** Every `iolapi` session logs them as a warning when it starts:
+
+- The cash available for T+1 buys and the status of a partly filled order have not been
+  confirmed against the real API (see "Main differences from v2" below).
+- It cannot always confirm the account without v2 (see "Account identity" below).
+
+**Choosing the API.** `broker_api` in the strategy config (see Operating keys) picks it:
+`"iolapi"`, also when the key is absent, or `"v2"`.
+
+**If you ran on v2 before `iolapi` became the default**, add the key to your config before
+the next session. A state folder that ran on v2 does not start while the key is absent:
+`argbot live` stops, sends nothing and leaves the state unchanged. **Until it starts, the
+stops of any position it holds are not watched.** Write `"broker_api": "v2"` to continue on
+v2, even with a position or an open order, or `"broker_api": "iolapi"` to switch, as
+described in "Switching a state from v2 to iolapi" below. The key does not change the
+configuration hash.
+
+**Starting a session.** Credentials come from `IOL_USERNAME` and
 `IOL_PASSWORD`, as with v2. `argbot live` checks both before the trading-day check, the
 clock check or any connection, and stops if one is missing. Both live gates
-(`LIVE_TRADING=true` and the typed phrase) still apply, and the session logs a warning that
-the adapter is experimental. A session uses one API for its market data, account reads and
-orders: if the `iolapi` adapter cannot be loaded, the session stops and never falls back to
+(`LIVE_TRADING=true` and the typed phrase) still apply. A session uses one API for its
+market data, account reads and orders: if the `iolapi` adapter cannot be loaded, the session stops and never falls back to
 v2. The only v2 requests an `iolapi` session can make are the read-only identity check
 described next.
 
@@ -553,8 +569,9 @@ was created with, except for `broker_api`, which the configuration hash ignores.
 existing v2 state to `iolapi`:
 
 1. Run the state on v2 until every order is finished and the bot holds no position.
-2. On a later trading day, before any session of that state starts that day, change only
-   `broker_api` to `iolapi`. Leave every other key exactly as it was.
+2. On a later trading day, before any session of that state starts that day, write
+   `"broker_api": "iolapi"` in the config. The key has to be there: its default does not
+   switch a state. Leave every other key exactly as it was.
 3. Start `argbot live` as usual. Before the clock check, the request budget or any
    request, it compares the API recorded in the state (absent means v2) with the
    configured one. It allows the change only if every order of the state is finished, no
@@ -574,11 +591,14 @@ the state. Turning it on later needs a new state folder, which starts with the r
 identity check.
 
 **Trade count.** The new API's quotes have no trade count. With
-`"count_trades_from_shares": true` (only with `iolapi`), the shares traded
+`"count_trades_from_shares": true` (only on `iolapi`), the shares traded
 (`volume.shares`) are copied into `cantidadOperaciones`. `entry_liquidity` then measures
 shares per minute instead of trades per minute, and the advisor's `trades` field carries
 shares. Off (the default), quotes have no trade count, so a configured `entry_liquidity`
-admits no entry.
+admits no entry. That combination is valid, but `argbot live` (at startup) and
+`argbot check-config` warn about it. `min_trades_per_minute` accepts at most 1000 per minute
+in both cases. That cap was set for trades: when shares are counted, 1000 shares per minute
+may be too low to filter out thin trading.
 
 **Minimum quantity.** The quote validator accepts only instruments whose lot and minimum
 quantity are 1. The new API gives the minimum in each instrument's asset data
@@ -636,8 +656,9 @@ account proof, a buy, a fill whose charges post late, and a stop sale. It also c
 filled orders that complete or are cancelled, and a new state folder: it starts after the v2
 identity check, is refused on another account, and later proves itself with its own order.
 `tests/test_iolapi_switch.py` runs a state on v2's offline simulator, switches it on the
-next trading day and continues on `SyntheticNewAPI`. It also covers each refused switch and
-the configuration hash. The other `tests/test_iolapi*.py` files cover the client, token refresh, readers, market data,
+next trading day and continues on `SyntheticNewAPI`. It also covers each refused switch,
+a missing `broker_api` key included, and the configuration hash.
+The other `tests/test_iolapi*.py` files cover the client, token refresh, readers, market data,
 trade count, budget and live wiring.
 
 ```bash

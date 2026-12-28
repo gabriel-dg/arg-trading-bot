@@ -1,6 +1,6 @@
-"""Live wiring of the broker_api switch: run_live_iol uses one whole API, v2 by default.
+"""Live wiring of the broker_api switch: run_live_iol uses one whole API, iolapi by default.
 
-The experimental new API (iolapi) never falls back to v2: whatever it needs that is
+The new API (iolapi) never falls back to v2: whatever it needs that is
 missing stops the session. It proves the configured account before the first
 reconciliation and any order, and runs with the HTTP libraries silenced (httpx logs
 whole URLs, transaction_id included). Only a state without recent finished orders asks
@@ -25,6 +25,7 @@ from test_iolapi_readers import (NUMBERS, OPS, DatedIOL, balances, book, book_or
 from test_operational_candidate import config as candidate_config
 from argbot import live, logging_config, ntp
 from argbot.brokers.iol.adapter import IOLExecutionBroker, NoReplayIOLClient
+from argbot.brokers.iol.budget import DEFAULT_BROKER_API
 from argbot.brokers.iol.exceptions import IOLAuthError
 from argbot.brokers.iol.iolapi import IOLApiClient, IOLApiExecutionBroker
 from argbot.brokers.iol.iolapi_market import IOLApiMarket
@@ -82,9 +83,8 @@ def token_response():
 
 # -- selection ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("over", [{}, {"broker_api": "v2"}])
-def test_the_default_and_v2_wire_the_v2_classes(over):
-    cfg = config(**over)
+def test_an_explicit_v2_wires_the_v2_classes():
+    cfg = config(broker_api="v2")
     validate_config(cfg)
     assert live.broker_api(cfg) == "v2"
     with offline() as http:
@@ -93,9 +93,11 @@ def test_the_default_and_v2_wire_the_v2_classes(over):
         assert type(live.market(cfg, client, None)) is IOLMarket
 
 
-def test_iolapi_wires_the_new_classes_over_the_session_client():
-    cfg = config(broker_api="iolapi")
+@pytest.mark.parametrize("over", [{}, {"broker_api": "iolapi"}])
+def test_the_default_and_iolapi_wire_the_new_classes_over_the_session_client(over):
+    cfg = config(**over)
     validate_config(cfg)
+    assert live.broker_api(cfg) == DEFAULT_BROKER_API == "iolapi"
     with offline() as http:
         client, broker = live.connect(cfg, http, "fictional", "fictional")
         assert type(client) is IOLApiClient and type(broker) is IOLApiExecutionBroker
@@ -371,7 +373,9 @@ def test_the_proof_passes_before_the_first_reconciliation(tmp_path, monkeypatch,
     # The configured v2-sized budget (4000 / 400) doubled for the new API.
     assert (counter["total"], counter["reserve"], counter["used"], counter["password_grants"]) == (8000, 800, 5, 1)
     warnings = live_messages(caplog, logging.WARNING)
-    assert warnings == [live.IOLAPI_EXPERIMENTAL] and "EXPERIMENTAL" in warnings[0]
+    assert warnings == [live.IOLAPI_KNOWN_LIMITS]
+    assert "Known limits" in warnings[0] and "T+1" in warnings[0] and "partly filled" in warnings[0]
+    assert "experimental" not in warnings[0].lower()
     assert not [r for r in caplog.records if NUMBERS[0] in r.getMessage()]  # httpx stayed silent
 
 
@@ -556,8 +560,44 @@ def test_an_unloadable_new_api_adapter_stops_the_session_without_falling_back(tm
     assert calls == [] and not (state / "clock.json").exists()
 
 
-@pytest.mark.parametrize("over", [{}, {"broker_api": "v2"}])
-def test_v2_stays_the_default_live_api(tmp_path, monkeypatch, caplog, over):
+def test_a_new_folder_without_the_key_runs_on_iolapi(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    number, seen = f"900001-{tmp_path}", []
+    path, state, calls = wire(tmp_path, monkeypatch, v2_responder(number, seen), prepared=False,
+                              account=ACCOUNT_PREFIX + number)
+    assert "broker_api" not in json.loads(path.read_text(encoding="utf-8"))
+    run(path, state)
+    assert seen[:2] == V2_CHECK and [r[1:] for r in seen[2:]] == IOLAPI_START
+    assert calls == [("candidate", "IOLApiExecutionBroker", "IOLApiMarket"), "start_session", "reconcile",
+                     "run_session"]
+    assert (budget_of(state)["total"], budget_of(state)["reserve"]) == (8000, 800)
+    assert live_messages(caplog, logging.WARNING) == [live.IOLAPI_KNOWN_LIMITS]
+
+
+LIQUIDITY = {"since": "11:00", "min_trades_per_minute": 1.0}
+
+
+@pytest.mark.parametrize("over,warned", [
+    ({}, True),
+    ({"broker_api": "iolapi"}, True),
+    ({"count_trades_from_shares": False}, True),
+    ({"count_trades_from_shares": True}, False),
+    ({"broker_api": "v2"}, False),
+])
+def test_startup_warns_about_entry_liquidity_without_a_trade_count(tmp_path, monkeypatch, caplog, over, warned):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("IOL_USERNAME", "fictional-user")
+    monkeypatch.setenv("IOL_PASSWORD", "fictional-pass")
+    path, state, _ = wire(tmp_path, monkeypatch, lambda request: httpx.Response(503, text="unavailable"),
+                          entry_liquidity=LIQUIDITY, **over)
+    with pytest.raises((AccountNotProven, IOLAuthError)):  # a warning only: the session goes on to its login
+        run(path, state)
+    assert budget_of(state)["used"] > 0
+    messages = [m for m in live_messages(caplog, logging.WARNING) if m != live.IOLAPI_KNOWN_LIMITS]
+    assert len(messages) == warned and all("entry_liquidity" in m and "NO entry" in m for m in messages)
+
+
+def test_an_explicit_v2_still_runs_on_v2(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
     monkeypatch.setenv("IOL_USERNAME", "fictional-user")
     monkeypatch.setenv("IOL_PASSWORD", "fictional-pass")
@@ -566,7 +606,7 @@ def test_v2_stays_the_default_live_api(tmp_path, monkeypatch, caplog, over):
     def respond(request):
         seen.append((request.method, request.url.path))
         return httpx.Response(503, text="unavailable")
-    path, state, calls = wire(tmp_path, monkeypatch, respond, **over)
+    path, state, calls = wire(tmp_path, monkeypatch, respond, broker_api="v2")
     with pytest.raises(IOLAuthError):
         run(path, state)
     assert seen == [("POST", "/token")]  # v2's login, and nothing of the new API

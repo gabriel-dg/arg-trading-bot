@@ -1,5 +1,4 @@
-"""Strict readers for IOL's new API (experimental): the same AccountView / OrderView as
-the v2 readers.
+"""Strict readers for IOL's new API: the same AccountView / OrderView as the v2 readers.
 
 API behaviour they rest on:
 - order numbers are shared with v2: an order placed through either API is found by

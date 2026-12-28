@@ -1,6 +1,6 @@
-"""The broker_api switch and the opt-in trade count of the experimental new API.
+"""The broker_api switch and the opt-in trade count of the new API.
 
-broker_api is "v2" (the default, also when absent) or "iolapi". The new API has no
+broker_api is "iolapi" (the default, also when absent) or "v2" (legacy). The new API has no
 trade count: only with count_trades_from_shares, valid on iolapi alone, does its
 volume.shares (shares, not trades) stand in for cantidadOperaciones in the entry
 liquidity rule. Off (the default) the quote carries no count and that rule admits no
@@ -13,9 +13,11 @@ import pytest
 
 from test_iolapi_market import RECEIVED, SHARES, FakeMarketClient, depth_data, quote_data
 from test_operational_candidate import config as candidate_config
+from argbot.brokers.iol.budget import DEFAULT_BROKER_API
 from argbot.brokers.iol.iolapi_market import IOLApiMarket, quote_payload
+from argbot.cli import main
 from argbot.market import quote as validate_quote
-from argbot.strategy.candidate import BROKER_APIS, liquid_enough, validate_config
+from argbot.strategy.candidate import BROKER_APIS, config_warnings, liquid_enough, validate_config
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "configs" / "examples" / "strategy.example.json"
@@ -33,19 +35,19 @@ def config(**over):
 
 # -- the configuration keys --------------------------------------------------------------
 
-def test_the_defaults_are_v2_with_the_trade_count_off():
+def test_the_defaults_are_iolapi_with_the_trade_count_off():
     for path in (EXAMPLE, FIXTURE):
         assert not set(KEYS) & set(json.loads(path.read_text(encoding="utf-8")))
     example = json.loads(EXAMPLE.read_text(encoding="utf-8"))
     example.update(account_id="synthetic-account", assigned_capital="50000")
     validate_config(example)
-    assert BROKER_APIS == ("v2", "iolapi")
+    assert BROKER_APIS == ("v2", "iolapi") and DEFAULT_BROKER_API == "iolapi"
     assert IOLApiMarket(FakeMarketClient()).count_trades_from_shares is False
     assert "cantidadOperaciones" not in quote_payload(quote_data(), depth_data(), 1, "AAA")
-    # Absent means v2: the option is refused exactly as with an explicit v2.
-    for cfg in (config(count_trades_from_shares=True), config(broker_api="v2", count_trades_from_shares=True)):
-        with pytest.raises(ValueError, match="needs the new API"):
-            validate_config(cfg)
+    # Absent means iolapi: the option is accepted, and refused only with an explicit v2.
+    validate_config(config(count_trades_from_shares=True))
+    with pytest.raises(ValueError, match="needs the new API"):
+        validate_config(config(broker_api="v2", count_trades_from_shares=True))
 
 
 @pytest.mark.parametrize("over", [{}, {"broker_api": "v2"}, {"broker_api": "iolapi"},
@@ -67,6 +69,38 @@ def test_an_unknown_api_is_refused(value):
 def test_the_trade_count_option_is_a_boolean(value):
     with pytest.raises(ValueError, match="^Unsupported trade count source$"):
         validate_config(config(broker_api="iolapi", count_trades_from_shares=value))
+
+
+# -- the warning about entry_liquidity without a trade count ---------------------------------
+
+WARNING_CASES = [
+    ({"entry_liquidity": LIQUIDITY}, True),
+    ({"entry_liquidity": LIQUIDITY, "broker_api": "iolapi"}, True),
+    ({"entry_liquidity": LIQUIDITY, "count_trades_from_shares": False}, True),
+    ({"entry_liquidity": LIQUIDITY, "count_trades_from_shares": True}, False),
+    ({"entry_liquidity": LIQUIDITY, "broker_api": "v2"}, False),
+    ({}, False),
+]
+
+
+@pytest.mark.parametrize("over,warned", WARNING_CASES)
+def test_check_config_warns_but_still_accepts_the_configuration(tmp_path, capsys, over, warned):
+    cfg = config(**over)
+    validate_config(cfg)  # a warning, never an error: paper mode shares this validator
+    assert len(config_warnings(cfg)) == warned
+    path = tmp_path / "strategy.json"
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    assert main(["check-config", "--config", str(path)]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["valid"] is True  # the warning goes to stderr
+    assert ("Warning: entry_liquidity is set" in err and "NO entry" in err) if warned else err == ""
+
+
+def test_the_liquidity_threshold_is_capped_at_1000_a_minute_on_both_apis():
+    for over in ({"broker_api": "v2"}, {"broker_api": "iolapi", "count_trades_from_shares": True}):
+        validate_config(config(entry_liquidity=dict(LIQUIDITY, min_trades_per_minute=1000), **over))
+        with pytest.raises(ValueError, match="entry liquidity"):
+            validate_config(config(entry_liquidity=dict(LIQUIDITY, min_trades_per_minute=1001), **over))
 
 
 # -- the mapping -------------------------------------------------------------------------

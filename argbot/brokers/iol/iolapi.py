@@ -1,4 +1,4 @@
-"""Experimental client for IOL's new API (api.iolinversiones.com), beside the v2 client.
+"""Client for IOL's new API (api.iolinversiones.com), the default one; v2 is the legacy API.
 
 Source: IOL's public OpenAPI document (version 1.0.0). Every 2xx body is
 {meta, data, error}; an error carries data null and error {message, code, details}.

@@ -62,8 +62,8 @@ argbot/
   brokers/
     base.py        protocolos Broker + MarketData, OrderView, AccountView
     paper.py       SyntheticExchange, PaperBroker, PaperMarket (por defecto)
-    iol/           adaptador IOL: auth, cliente, lectores de órdenes/cuenta, datos de mercado, presupuesto (v2, por defecto);
-                   iolapi*.py, el adaptador experimental para la API nueva de IOL, con un simulador offline
+    iol/           adaptador IOL: auth, cliente, lectores de órdenes/cuenta, datos de mercado, presupuesto (v2, heredada);
+                   iolapi*.py, el adaptador por defecto, para la API nueva de IOL, con un simulador offline
   execution.py     libro durable de órdenes, conciliación antes de cada envío, nunca reenvía
   strategy/
     rules.py       reglas puras de entrada y stop (la estrategia de ejemplo)
@@ -131,7 +131,7 @@ Las claves de configuración están en castellano cuando vienen del vocabulario 
 | `schema` | schema version | Tiene que ser `1`. Identifica esta forma de configuración. |
 | `status` | publication status | En el ejemplo es `candidate_not_authorized_for_live`. También se acepta `synthetic` (el modo paper lo asigna). |
 | `broker_order_timezone` | broker order timezone | Zona horaria usada para interpretar marcas de tiempo naive en el detalle de órdenes del broker. Solo se acepta `America/Argentina/Buenos_Aires`. |
-| `account_id` | account identity | Tiene que coincidir con la identidad que informa el adaptador del broker, y es la clave del lease de la cuenta. En el ejemplo es `null`; es obligatorio en live y el modo paper lo completa. |
+| `account_id` | account identity | Tiene que ser la identidad de tu cuenta, y es la clave del lease de la cuenta. Cómo se controla depende de la API (ver [La API nueva de IOL](#la-api-nueva-de-iol)). En el ejemplo es `null`; es obligatorio en live y el modo paper lo completa. |
 | `external_positions` | external positions | Opcional. Instrumentos de la cuenta que el bot no administra (`{"SIMBOLO": cantidad}`), para que la conciliación los acepte. Se lee al crear la carpeta de estado. |
 | `assigned_capital` | assigned capital | Capital usado como base para el tamaño de las posiciones y el tope de exposición. En el ejemplo es `null`; es obligatorio en live y el modo paper lo completa. |
 | `fee_reserve` | fee reserve | Fracción reservada en cada compra para comisión, derechos de mercado e IVA. Hay que cargarla con el costo total real del broker. |
@@ -147,10 +147,10 @@ Las claves de configuración están en castellano cuando vienen del vocabulario 
 | `managed_quote_age_seconds` | managed quote age | Tope de antigüedad más holgado al administrar posiciones abiertas (stops). Tiene que quedar entre `max_quote_age_seconds` y `poll_seconds`. |
 | `max_spread_pct` | maximum spread | Los spreads anchos bloquean entradas, nunca salidas. |
 | `max_scale_change_pct` | maximum scale change | Si el último precio difiere del cierre anterior en más que esto, la cotización se trata como un posible split sin ajustar. |
-| `http_session_budget` | HTTP session budget | Máximo de pedidos HTTP por sesión, incluidos lecturas, escrituras y autenticación. |
-| `http_management_reserve` | HTTP management reserve | Parte de ese presupuesto que se reserva para que los pedidos ordinarios de datos de mercado se corten antes, y quede margen para órdenes, lecturas de cuenta y cotizaciones prioritarias. |
-| `broker_api` | broker API | Opcional. La API de IOL que usa `argbot live` durante toda la rueda: `v2` (por defecto, también si falta) o `iolapi`, el adaptador experimental para la API nueva de IOL (ver [La API nueva de IOL (experimental)](#la-api-nueva-de-iol-experimental)). Cualquier otro valor se rechaza. El modo paper no la usa. Es la única clave que el hash de configuración ignora, así que un estado existente puede cambiarla, pero solo entre ruedas, sin órdenes abiertas y sin posiciones (ver [La API nueva de IOL (experimental)](#la-api-nueva-de-iol-experimental)). |
-| `count_trades_from_shares` | trade count from shares | Opcional, apagada salvo `true`, y solo se acepta con `"broker_api": "iolapi"`. La API nueva no informa cantidad de operaciones; con esta opción, las acciones negociadas ocupan su lugar. A diferencia de `broker_api`, forma parte del hash de configuración: agregar la clave, aunque sea con `false`, o cambiarla requiere una carpeta de estado nueva. |
+| `http_session_budget` | HTTP session budget | Máximo de pedidos HTTP por sesión, incluidos lecturas, escrituras y autenticación. Está pensado para v2: una rueda con `iolapi` lo duplica. |
+| `http_management_reserve` | HTTP management reserve | Parte de ese presupuesto que se reserva para que los pedidos ordinarios de datos de mercado se corten antes, y quede margen para órdenes, lecturas de cuenta y cotizaciones prioritarias. También se duplica con `iolapi`. |
+| `broker_api` | broker API | Opcional. La API de IOL que usa `argbot live` durante toda la rueda: `iolapi`, la API nueva de IOL (por defecto, también si falta la clave), o `v2`, la heredada (ver [La API nueva de IOL](#la-api-nueva-de-iol)). Cualquier otro valor se rechaza. El modo paper no la usa. Es la única clave que el hash de configuración ignora, así que un estado existente puede cambiarla, pero solo entre ruedas, sin órdenes abiertas y sin posiciones, y solo con la clave escrita de forma explícita: un estado que operó con v2 no arranca mientras falte la clave (ver [La API nueva de IOL](#la-api-nueva-de-iol)). |
+| `count_trades_from_shares` | trade count from shares | Opcional, apagada salvo `true`, y solo se acepta con `iolapi` (se rechaza con `"broker_api": "v2"`). La API nueva no informa cantidad de operaciones; con esta opción, las acciones negociadas ocupan su lugar. A diferencia de `broker_api`, forma parte del hash de configuración: agregar la clave, aunque sea con `false`, o cambiarla requiere una carpeta de estado nueva. |
 | `advisor.capture_enabled` | advisor capture | Opcional, apagada salvo `true`. En cada ventana de entrada el bot además escribe en su propio archivo de estado un lote para un asesor sombra opcional: los símbolos candidatos con cuatro rasgos cada uno (caída, rango del día, precio contra VWAP, spread), más los excluidos y los elegidos por la regla; sin datos de cuenta. Sin red, sin modelo y sin cambios en las órdenes. Agregar el bloque, aunque sea con `false`, cambia el hash de configuración, así que definilo al crear la carpeta de estado. |
 
 ### Claves de la estrategia
@@ -205,9 +205,10 @@ Estas viven dentro del objeto `strategy`.
   mínima no es 1 se rechazan de la misma forma.
 - **Liquidez**: los spreads anchos (`max_spread_pct`) y el negocio escaso
   (`entry_liquidity`, operaciones por minuto) bloquean entradas, nunca salidas. `entry_liquidity` es
-  opcional y no está en la configuración de ejemplo. En `iolapi` con
+  opcional y no está en la configuración de ejemplo. En `iolapi` (por defecto) con
   `count_trades_from_shares` apagada, las cotizaciones no traen cantidad de operaciones, así
-  que un `entry_liquidity` configurado no admite ninguna entrada.
+  que un `entry_liquidity` configurado no admite ninguna entrada; `argbot live` y
+  `argbot check-config` lo advierten. Su `min_trades_per_minute` acepta como máximo 1000.
 - **Tickers**: símbolos de BYMA, como acciones locales y CEDEARs (`cedears`).
 - **Feriados**: el calendario de `argbot/exchange.py` y `argbot/sessions.py` está
   **revisado hasta el 18 de noviembre de 2027** (feriados y cierres anunciados durante el
@@ -222,8 +223,9 @@ Estas viven dentro del objeto `strategy`.
   live no pueda arrancar.
 - **Higiene de datos**: se rechazan las cotizaciones más viejas que `max_quote_age_seconds` o "del futuro";
   la historia diaria necesita 35 ruedas válidas.
-- **Eventos corporativos**: el modo live lee la historia diaria sin ajustar de IOL. Un split
-  aparece como un salto entre la cotización y el último cierre (`max_scale_change_pct`); se
+- **Eventos corporativos**: a v2 se le pide la historia diaria sin ajustar. En `iolapi` el
+  pedido no lo indica, y no se confirmó si su historia viene ajustada. Con historia sin
+  ajustar, un split aparece como un salto entre la cotización y el último cierre (`max_scale_change_pct`); se
   **detecta y se bloquea, no se ajusta**: se rechazan las cotizaciones de ese símbolo, así
   que no tiene entradas y su stop no se evalúa sobre el precio inconsistente. Los dividendos
   en efectivo y los cambios de ratio de los CEDEARs tampoco se ajustan y pueden distorsionar
@@ -488,18 +490,19 @@ El modo live está apagado salvo que se lo encienda de manera deliberada, y la r
 1. Copiar `configs/examples/strategy.example.json` a `configs/local/` (ignorado por git) y
    cargar el universo propio, `assigned_capital` y cada parámetro.
 2. Poner en `account_id` la identidad que el adaptador de IOL informa para la cuenta:
-   `IOL:inversion_Argentina_Pesos:<número de cuenta de IOL>`. Si no coincide, `argbot live`
-   se detiene antes de enviar nada y lo avisa. El adaptador experimental `iolapi` mantiene
-   este mismo valor, pero no puede leerlo del broker (ver
-   [La API nueva de IOL (experimental)](#la-api-nueva-de-iol-experimental)).
+   `IOL:inversion_Argentina_Pesos:<número de cuenta de IOL>`. El adaptador por
+   defecto, `iolapi`, no puede leerla de la API nueva, así que la rueda prueba la cuenta de
+   otra forma; con una carpeta de estado nueva, es un control de solo lectura contra v2 (ver
+   [La API nueva de IOL](#la-api-nueva-de-iol)). Si la cuenta no se confirma, `argbot live`
+   se detiene antes de enviar cualquier orden y lo avisa.
 3. Si la cuenta tiene instrumentos que el bot no debe administrar, listarlos en
    `external_positions` (`{"SIMBOLO": cantidad}`); si no, la conciliación falla. Se lee solo
    cuando se crea la carpeta de estado.
 4. Poner `IOL_USERNAME` e `IOL_PASSWORD` en el entorno del proceso (por ejemplo con
    `export` o `$env:`). El bot lee esas variables él mismo; no carga un archivo `.env`.
-   Con v2, los tokens quedan solo en memoria, salvo que se le pase `token_path` a `IOLAuth`
-   (una caché JSON en texto plano; en Windows, `chmod 0600` no tiene efecto). El adaptador
-   `iolapi` usa las mismas dos variables y guarda sus tokens solo en memoria. El modo live
+   Las dos API usan las mismas dos variables. El adaptador `iolapi` guarda sus tokens solo
+   en memoria, y v2 también, salvo que se le pase `token_path` a `IOLAuth` (una caché JSON
+   en texto plano; en Windows, `chmod 0600` no tiene efecto). El modo live
    usa siempre la API de producción de IOL; este proyecto no tiene modo sandbox.
 5. Arrancarlo y escribir la frase de confirmación cuando se pida. Sin las dos cosas, no se
    envía nada.
@@ -521,23 +524,36 @@ el `argbot monitor` opcional puede avisar si quedó vieja, pero nada reinicia el
 computadora o la conexión, las posiciones abiertas quedan sin stop hasta que el bot vuelva a
 correr. Hay que vigilarlo.
 
-## La API nueva de IOL (experimental)
+## La API nueva de IOL
 
-`argbot/brokers/iol/` contiene dos adaptadores. v2 (`/api/v2`, login en `/token`) es el
-adaptador por defecto y el que describen los pasos de arriba. `iolapi` (`iolapi.py`,
-`iolapi_readers.py` e `iolapi_market.py`) habla con la API más nueva de IOL
-(`api.iolinversiones.com`, login en `/auth/token`). Es **experimental**: se publica para
-leerlo y probarlo offline, y no siempre puede confirmar la cuenta sin v2, como se describe
-abajo. Para operar en live, conviene seguir con v2.
+`argbot/brokers/iol/` contiene dos adaptadores. `iolapi` (`iolapi.py`, `iolapi_readers.py` e
+`iolapi_market.py`) habla con la API nueva de IOL (`api.iolinversiones.com`, login en
+`/auth/token`) y es el adaptador **por defecto**. v2 (`/api/v2`, login en `/token`) es la
+opción **heredada** (legacy).
 
-**Cómo activarla.** Poné `"broker_api": "iolapi"` en la config de estrategia (ver Claves
-operativas). Una carpeta de estado existente cambia de API solo como se describe más abajo,
-en "Pasar un estado de v2 a iolapi". Las credenciales salen de `IOL_USERNAME` e
+**Límites conocidos de `iolapi`.** Cada rueda con `iolapi` los registra como advertencia al
+arrancar:
+
+- El efectivo disponible para compras a T+1 y el estado de una orden ejecutada en parte no
+  se confirmaron contra la API real (ver "Diferencias principales con v2" más abajo).
+- No siempre puede confirmar la cuenta sin v2 (ver "Identidad de la cuenta" más abajo).
+
+**Cómo elegir la API.** La define `broker_api` en la config de estrategia (ver Claves
+operativas): `"iolapi"`, también si falta la clave, o `"v2"`.
+
+**Si operabas con v2 antes de que `iolapi` fuera la API por defecto**, agregá la clave a tu
+config antes de la próxima rueda. Una carpeta de estado que operó con v2 no arranca mientras
+falte la clave: `argbot live` se detiene, no envía nada y deja el estado sin cambios. **Hasta
+que arranque, nadie controla los stops de las posiciones que tenga.** Poné
+`"broker_api": "v2"` para seguir con v2, incluso con una posición o una orden abierta, o
+`"broker_api": "iolapi"` para cambiar, como se describe más abajo en "Pasar un estado de v2 a
+iolapi". La clave no cambia el hash de configuración.
+
+**Arranque de una rueda.** Las credenciales salen de `IOL_USERNAME` e
 `IOL_PASSWORD`, igual que con v2. `argbot live` controla las dos antes de chequear el día
 hábil y el reloj y antes de cualquier conexión, y se detiene si falta alguna. Las dos
-habilitaciones de live (`LIVE_TRADING=true` y la frase escrita) siguen vigentes, y la rueda
-registra una advertencia de que el adaptador es experimental. Una rueda usa una sola API
-para los datos de mercado, las lecturas de la cuenta y las órdenes: si el adaptador `iolapi`
+habilitaciones de live (`LIVE_TRADING=true` y la frase escrita) siguen vigentes. Una rueda
+usa una sola API para los datos de mercado, las lecturas de la cuenta y las órdenes: si el adaptador `iolapi`
 no se puede cargar, la rueda se detiene y nunca vuelve a v2. Los únicos pedidos a v2 que
 puede hacer una rueda con `iolapi` son los del control de identidad de solo lectura que se
 describe a continuación.
@@ -579,7 +595,8 @@ un estado existente de v2:
 1. Operá el estado con v2 hasta que todas las órdenes estén terminadas y el bot no tenga
    ninguna posición.
 2. En un día hábil posterior, antes de que arranque cualquier rueda de ese estado ese día,
-   cambiá solo `broker_api` a `iolapi`. Dejá todas las demás claves exactamente como
+   escribí `"broker_api": "iolapi"` en la config. La clave tiene que estar: su valor por
+   defecto no cambia la API de un estado. Dejá todas las demás claves exactamente como
    estaban.
 3. Arrancá `argbot live` como siempre. Antes del control del reloj, del presupuesto de
    pedidos y de cualquier pedido, compara la API registrada en el estado (si falta, es v2)
@@ -606,6 +623,10 @@ negociadas (`volume.shares`) se copian en `cantidadOperaciones`. Entonces
 `entry_liquidity` mide acciones por minuto en lugar de operaciones por minuto, y el campo
 `trades` del asesor lleva acciones. Apagada (por defecto), las cotizaciones no traen
 cantidad de operaciones, así que un `entry_liquidity` configurado no admite ninguna entrada.
+Esa combinación es válida, pero `argbot live` (al arrancar) y `argbot check-config` la
+advierten. `min_trades_per_minute` acepta como máximo 1000 por minuto en los dos casos. Ese
+tope se pensó para operaciones: cuando se cuentan acciones, 1000 acciones por minuto puede ser
+muy poco para filtrar el negocio escaso.
 
 **Cantidad mínima.** El validador de cotizaciones acepta solo instrumentos con lote y
 cantidad mínima iguales a 1. La API nueva informa el mínimo en los datos de cada instrumento
@@ -673,7 +694,8 @@ de estado nueva: arranca después del control de identidad con v2, se rechaza si
 otra y más adelante prueba la cuenta con su propia orden.
 `tests/test_iolapi_switch.py` opera un estado con el simulador offline de v2, lo pasa a
 `iolapi` el día hábil siguiente y sigue con `SyntheticNewAPI`. También cubre cada cambio
-rechazado y el hash de configuración. Los otros archivos `tests/test_iolapi*.py` cubren el cliente, la renovación del token, los lectores, los datos
+rechazado, incluso cuando falta la clave `broker_api`, y el hash de configuración.
+Los otros archivos `tests/test_iolapi*.py` cubren el cliente, la renovación del token, los lectores, los datos
 de mercado, la cantidad de operaciones, el presupuesto y el cableado live.
 
 ```bash

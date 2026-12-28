@@ -1,4 +1,4 @@
-"""Market input from IOL's new API (experimental): quote + depth to the canonical quote,
+"""Market input from IOL's new API: quote + depth to the canonical quote,
 bars to daily rows. Synthetic payloads and fake or mocked clients only, no network."""
 from datetime import date, datetime, timedelta, timezone
 

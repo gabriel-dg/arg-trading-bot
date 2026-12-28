@@ -33,11 +33,13 @@ API_LOG_LEVEL = logging.WARNING
 # minutes. The new API's token is renewed once less than poll_seconds plus this slack
 # remains, so the renewal happens while the token is still valid.
 REFRESH_SLACK_SECONDS = 180
-IOLAPI_EXPERIMENTAL = (
-    "broker_api is 'iolapi': the adapter for IOL's new API is EXPERIMENTAL and v2 stays the default. "
-    "The new API names no account number, so the session must prove the configured account with "
-    "the state's own recent finished orders. A state without them needs one read-only v2 check of "
-    "account_id at each start. A failed proof stops the session before any reconciliation or order.")
+# Kept until T+1 cash and the status of a partly filled order are confirmed live (see the
+# open points in argbot/brokers/iol/iolapi_readers.py).
+IOLAPI_KNOWN_LIMITS = (
+    "This session uses IOL's new API (iolapi). Known limits: the cash available for T+1 buys and the "
+    "status of a partly filled order are not confirmed against the real API yet. The account is proven "
+    "with the state's own recent finished orders; a state without them needs one read-only v2 check at "
+    "each start.")
 IOLAPI_PROOF_HELP = {
     "no_recent_orders": "the state holds no finished order with a broker number from the last {days} days, "
                         "and no other identity check was available",
@@ -83,11 +85,12 @@ def silence_api_loggers() -> None:
 
 
 def broker_api(cfg) -> str:
-    """The session's one broker API: v2 (the default, also when absent) or iolapi."""
+    """The session's one broker API: iolapi (the default, also when absent) or v2 (legacy)."""
+    from argbot.brokers.iol.budget import DEFAULT_BROKER_API
     from argbot.execution import ExecutionBlocked
     from argbot.strategy.candidate import BROKER_APIS
 
-    api = cfg.get("broker_api", "v2")
+    api = cfg.get("broker_api", DEFAULT_BROKER_API)
     if not isinstance(api, str) or api not in BROKER_APIS:
         raise ExecutionBlocked("Unsupported broker API")
     return api
@@ -199,12 +202,14 @@ def switch_broker_api(controller, cfg, day: date, *, now=None) -> None:
     """Lets a state change broker_api only between sessions, with nothing at the broker.
 
     Runs before the clock check, the session budget and any request. A state without a
-    recorded API ran on v2; a new state has none yet and nothing to switch. A change is
-    allowed only if every order of the state is finished, no session of this state
-    started today (no budget recorded for `day`) and the bot holds no position. Otherwise
-    it raises ExecutionBlocked naming the failed condition and writes nothing. An allowed
-    change is recorded in the strategy state (broker_api, broker_api_changes) with one
-    commit, whose audit event carries the change."""
+    recorded API ran on v2, whatever the configuration default is; a new state has none yet
+    and nothing to switch. A configuration without the broker_api key never changes a
+    state's API: the switch has to be written explicitly. A change is allowed only if every
+    order of the state is finished, no session of this state started today (no budget
+    recorded for `day`) and the bot holds no position. Otherwise it raises
+    ExecutionBlocked naming the failed condition and writes nothing. An allowed change is
+    recorded in the strategy state (broker_api, broker_api_changes) with one commit, whose
+    audit event carries the change."""
     from argbot.execution import TERMINAL, ExecutionBlocked
     from argbot.strategy.candidate import config_hashes
 
@@ -213,11 +218,17 @@ def switch_broker_api(controller, cfg, day: date, *, now=None) -> None:
     api = broker_api(cfg)
     if not runtime:
         return
-    stored = runtime.get("broker_api", "v2")
+    stored = runtime.get("broker_api", "v2")  # not DEFAULT_BROKER_API: only v2 ran unrecorded
     if stored == api:
         return
     refused = f"broker_api changes from {stored} to {api}, refused: "
     unchanged = " Nothing was sent and the state is unchanged."
+    if "broker_api" not in cfg:
+        # First, before the conditions below: a state that holds a position has to be told
+        # how to keep running, because nothing watches its stops until it starts.
+        raise ExecutionBlocked(refused + f"the configuration has no broker_api key, whose default is now {api}, "
+                               f"and this state ran on {stored}. Write \"broker_api\": \"{stored}\" to continue on "
+                               f"{stored}, or \"broker_api\": \"{api}\" to switch." + unchanged)
     if runtime.get("config_hash") not in config_hashes(cfg):
         raise ExecutionBlocked(refused + "other settings changed too; explicit migration required." + unchanged)
     unfinished = [o for o in state["orders"].values() if o["state"] not in TERMINAL]
@@ -242,8 +253,8 @@ def run_live_iol(config_path: Path, state_dir: Path, *, environ=None, ask=input,
                  today: date | None = None) -> None:
     """One admitted session against IOL. Credentials come from IOL_USERNAME / IOL_PASSWORD.
 
-    broker_api in the configuration picks one whole API for the session: v2 (the default,
-    also when absent) or the experimental new API, iolapi. Market data, account reads and
+    broker_api in the configuration picks one whole API for the session: iolapi, IOL's new
+    API (the default, also when absent), or v2, the legacy one. Market data, account reads and
     orders all use that API, and an iolapi session never falls back to v2: anything it needs
     that is missing stops it. Its one use of v2 is the read-only identity check of a state
     without recent finished orders.
@@ -258,7 +269,7 @@ def run_live_iol(config_path: Path, state_dir: Path, *, environ=None, ask=input,
     from argbot.ntp import measure_clock
     from argbot.paper_session import load_config
     from argbot.sessions import is_trading_day, require_reviewed, trading_day_before
-    from argbot.strategy.candidate import ART, Candidate, session_end, validate_config
+    from argbot.strategy.candidate import ART, Candidate, config_warnings, session_end, validate_config
 
     from argbot.logging_config import configure_live_logging
 
@@ -269,9 +280,11 @@ def run_live_iol(config_path: Path, state_dir: Path, *, environ=None, ask=input,
     api = broker_api(cfg)
     user = password = None
     if api == "iolapi":
-        LOG.warning(IOLAPI_EXPERIMENTAL)
+        LOG.warning(IOLAPI_KNOWN_LIMITS)
         _, iolapi_readers, _ = _iolapi()
         user, password = iolapi_credentials(environ)
+    for warning in config_warnings(cfg):
+        LOG.warning(warning)
     day = today or datetime.now(timezone.utc).astimezone(ART).date()
     # Before the state folder, the clock check and any login.
     try:

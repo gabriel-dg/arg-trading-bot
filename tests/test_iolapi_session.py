@@ -1,4 +1,4 @@
-"""An offline session on the experimental new API (broker_api "iolapi"), end to end.
+"""An offline session on the new API (broker_api "iolapi"), end to end.
 
 The pieces `argbot live` assembles for iolapi (connect, market, the account proof, the
 request budget and the send guard) and the real Candidate run against SyntheticNewAPI

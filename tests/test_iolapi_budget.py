@@ -1,6 +1,6 @@
 """The session budget and the live guard on the paths of both APIs.
 
-The new API (experimental, broker_api "iolapi") logs in at /auth/token with JSON and
+The new API (broker_api "iolapi", the default) logs in at /auth/token with JSON and
 reads prices at /broker/market-data and /broker/assets; v2 keeps /token, Cotizacion
 and seriehistorica, tested here for regressions. Placeholder symbols, synthetic
 dates, MockTransport only: no credentials, no network.
@@ -15,8 +15,9 @@ import pytest
 from test_iolapi_readers import FakeAuth, answering, recent_book
 from test_iolapi_readers import TODAY as PROOF_TODAY
 from test_iolapi_refresh import AUTH_EVENTS, Clock, TokenServer, auth_for, no_secrets
-from argbot.brokers.iol.budget import (IOLAPI_REQUEST_FACTOR, LOGIN_PATHS, PASSWORD_GRANT_LIMIT, BudgetTransport,
-                                       SessionBudget, grant_type, market_read, quote_read, session_limits)
+from argbot.brokers.iol.budget import (DEFAULT_BROKER_API, IOLAPI_REQUEST_FACTOR, LOGIN_PATHS,
+                                       PASSWORD_GRANT_LIMIT, BudgetTransport, SessionBudget, grant_type,
+                                       market_read, quote_read, session_limits)
 from argbot.brokers.iol.iolapi import IOLApiAuth, IOLApiClient
 from argbot.brokers.iol.iolapi_readers import PROOF_ORDERS, AccountNotProven, prove_account
 from argbot.execution import QUOTE_EXPIRED, ExecutionBlocked, ExecutionController, RequestNotSent
@@ -66,7 +67,7 @@ def test_login_paths_are_the_two_token_endpoints():
 def test_session_limits_double_the_configured_budget_only_for_the_new_api():
     base = {"http_session_budget": 1500, "http_management_reserve": 150}
     assert IOLAPI_REQUEST_FACTOR == 2
-    assert session_limits(base) == (1500, 150)
+    assert DEFAULT_BROKER_API == "iolapi" and session_limits(base) == (3000, 300)  # absent means iolapi
     assert session_limits(dict(base, broker_api="v2")) == (1500, 150)
     assert session_limits(dict(base, broker_api="iolapi")) == (3000, 300)
 
