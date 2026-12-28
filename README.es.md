@@ -527,8 +527,8 @@ correr. Hay que vigilarlo.
 adaptador por defecto y el que describen los pasos de arriba. `iolapi` (`iolapi.py`,
 `iolapi_readers.py` e `iolapi_market.py`) habla con la API más nueva de IOL
 (`api.iolinversiones.com`, login en `/auth/token`). Es **experimental**: se publica para
-leerlo y probarlo offline, y tiene un límite conocido sobre la identidad de la cuenta, que
-se describe abajo. Para operar en live, conviene seguir con v2.
+leerlo y probarlo offline, y no siempre puede confirmar la cuenta sin v2, como se describe
+abajo. Para operar en live, conviene seguir con v2.
 
 **Cómo activarla.** Poné `"broker_api": "iolapi"` en la config de estrategia (ver Claves
 operativas). Una carpeta de estado existente cambia de API solo como se describe más abajo,
@@ -537,8 +537,10 @@ en "Pasar un estado de v2 a iolapi". Las credenciales salen de `IOL_USERNAME` e
 hábil y el reloj y antes de cualquier conexión, y se detiene si falta alguna. Las dos
 habilitaciones de live (`LIVE_TRADING=true` y la frase escrita) siguen vigentes, y la rueda
 registra una advertencia de que el adaptador es experimental. Una rueda usa una sola API
-durante toda su vida: si el adaptador `iolapi` no se puede cargar, la rueda se detiene y
-nunca vuelve a v2.
+para los datos de mercado, las lecturas de la cuenta y las órdenes: si el adaptador `iolapi`
+no se puede cargar, la rueda se detiene y nunca vuelve a v2. Los únicos pedidos a v2 que
+puede hacer una rueda con `iolapi` son los del control de identidad de solo lectura que se
+describe a continuación.
 
 **Identidad de la cuenta.** La API nueva no informa número de cuenta, así que no puede
 confirmar `account_id` como lo hace v2. `account_id` mantiene su forma de v2 y sigue siendo
@@ -547,17 +549,32 @@ que la rueda prueba que es la cuenta configurada con las órdenes del propio est
 hasta 3 de las órdenes terminadas más recientes que tienen número del broker y se crearon en
 los últimos 30 días, busca cada una y exige que coincidan número, símbolo, lado, cantidad y
 precio límite. La prueba corre después del inicio de la rueda (login y lecturas de historia
-diaria) y antes de la primera conciliación o de cualquier orden. Un estado sin esas órdenes
-se detiene con `no_recent_orders`; los otros motivos son `order_not_found`,
-`order_mismatch` y `read_failed`. Los logs y los errores nombran solo el motivo, nunca un
-número de cuenta ni de orden. En esos casos, usá v2.
+diaria) y antes de la primera conciliación o de cualquier orden. Si falla, la rueda se
+detiene con `order_not_found`, `order_mismatch` o `read_failed`, y no se consulta a v2.
 
-Una carpeta de estado nueva no tiene órdenes para la prueba, así que una rueda con `iolapi`
-no puede arrancar desde una.
+Una carpeta de estado nueva, o un estado sin ninguna de esas órdenes en los últimos 30 días,
+no tiene nada para buscar (`no_recent_orders`). Solo en ese caso, la rueda le pregunta a v2 de
+qué cuenta son las credenciales: un login en v2 y una lectura de `estadocuenta`, con los
+mismos `IOL_USERNAME` e `IOL_PASSWORD`, antes de pedirle nada a la API nueva. La identidad que
+informa v2 tiene que ser igual a `account_id`; así, una carpeta de estado nueva puede arrancar
+con `iolapi`.
+
+- **v2 tiene que estar disponible.** Si falla el login o la lectura, la rueda se detiene con
+  `v2_check_failed`; si la cuenta es otra, con `v2_account_mismatch`. Esto también vale para un
+  estado con una posición abierta: hasta que la rueda pueda arrancar, nadie controla sus stops.
+- **Se repite en cada arranque** hasta que el estado tenga una orden terminada reciente propia.
+  El resultado nunca se guarda en el estado.
+- **Cuenta en el presupuesto de pedidos de la rueda**, y su login cuenta en el tope de 6 logins
+  con contraseña, así que cada uno de esos arranques usa dos.
+- **Supone que un mismo login llega a la misma cuenta en las dos APIs.** La API nueva no da
+  ninguna forma de comprobarlo.
+
+Los logs y los errores nombran solo el motivo, nunca un número de cuenta ni de orden, un token
+ni una credencial.
 
 **Pasar un estado de v2 a iolapi.** Una carpeta de estado queda atada a la configuración con
-la que se creó, salvo `broker_api`, que el hash de configuración ignora. Para usar `iolapi`,
-empezá con v2 y cambiá después:
+la que se creó, salvo `broker_api`, que el hash de configuración ignora. Para pasar a `iolapi`
+un estado existente de v2:
 
 1. Operá el estado con v2 hasta que todas las órdenes estén terminadas y el bot no tenga
    ninguna posición.
@@ -574,14 +591,14 @@ empezá con v2 y cambiá después:
 Un cambio permitido queda registrado en el estado: el registro de la estrategia guarda
 `broker_api` y una entrada en `broker_api_changes` (desde, hacia y hora), y un evento del
 libro durable de órdenes lleva el mismo cambio. Cada rueda registra la API con la que corre.
-Después, la prueba de la cuenta busca las órdenes terminadas de v2 del estado, así que
-tienen que ser de los últimos 30 días. Volver a v2 sigue las mismas reglas.
+Después, la prueba de la cuenta busca las órdenes terminadas de v2 del estado. Si ninguna es de
+los últimos 30 días, la rueda necesita el control de identidad de solo lectura con v2 que se
+describe arriba. Volver a v2 sigue las mismas reglas.
 
 Un estado de v2 puede cambiar solo con `count_trades_from_shares` apagada, es decir, sin la
 clave: v2 rechaza la clave en `true`, y el hash la sigue contando, así que agregarla aunque
 sea con `false` bloquea el estado. Activarla más adelante requiere una carpeta de estado
-nueva, y una carpeta de estado nueva no puede pasar la prueba de la cuenta
-(`no_recent_orders`).
+nueva, que arranca con el control de identidad de solo lectura con v2.
 
 **Cantidad de operaciones.** Las cotizaciones de la API nueva no traen cantidad de
 operaciones. Con `"count_trades_from_shares": true` (solo con `iolapi`), las acciones
@@ -601,7 +618,8 @@ mínimo de orden, por eso el control sigue siendo estricto.
 puntas) donde v2 usaba uno, más una lectura de datos del instrumento por símbolo. Dejá
 `http_session_budget` y `http_management_reserve` con sus valores pensados para v2: una
 rueda con `iolapi` duplica los dos. El tope de 6 logins con contraseña por rueda también
-rige para el login nuevo (`/auth/token`); las renovaciones de token no cuentan contra él.
+rige para el login nuevo (`/auth/token`) y lo comparte el login del control de identidad con
+v2; las renovaciones de token no cuentan contra él.
 
 **Logs.** httpx registra la URL completa de cada pedido, y una búsqueda de orden en la API
 nueva lleva ahí el número de orden. `argbot live` pone los loggers `httpx` y `httpcore` y
@@ -650,8 +668,9 @@ tarde, las ejecuciones parciales sin costos registrados, la búsqueda por númer
 imita límites de frecuencia, y no está conectado a ningún comando.
 `tests/test_iolapi_session.py` lo usa para una rueda de punta a punta sobre el cableado live:
 la prueba de la cuenta, una compra, una ejecución cuyos costos llegan tarde y una venta por
-stop. También cubre órdenes ejecutadas en parte que se completan o se cancelan, y controla
-que, con un estado sin órdenes recientes, la prueba falle sin enviar ninguna búsqueda.
+stop. También cubre órdenes ejecutadas en parte que se completan o se cancelan, y una carpeta
+de estado nueva: arranca después del control de identidad con v2, se rechaza si la cuenta es
+otra y más adelante prueba la cuenta con su propia orden.
 `tests/test_iolapi_switch.py` opera un estado con el simulador offline de v2, lo pasa a
 `iolapi` el día hábil siguiente y sigue con `SyntheticNewAPI`. También cubre cada cambio
 rechazado y el hash de configuración. Los otros archivos `tests/test_iolapi*.py` cubren el cliente, la renovación del token, los lectores, los datos

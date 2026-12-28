@@ -19,9 +19,11 @@ Account identity. The new API names no account number: positions.account is the
 account's country code. So the configured `account_id` (the v2 identity) stays the
 lease key, and these readers carry it only after `prove_account` has found the book's
 own recent order numbers in this session's account. Until then, and after a refusal,
-every account and order view is refused: there is no fallback. A book without recent
-finished orders cannot be proven (`no_recent_orders`): this is a known limit of the
-experimental iolapi adapter.
+every account and order view is refused. Only a book without recent finished orders
+(`no_recent_orders`) may be shown to be the configured account another way: by the
+identity an injected `identity_check` reads (`argbot live` reads it from v2). Without that
+check it stays refused, and no other refusal ever reaches it. The outcome lives in the
+readers' memory only, so each session proves the account again.
 
 Open points (unknown shapes fail closed):
 - which balance equals v2's hrs24.disponibleOperar during a session (`t1_cash` is a
@@ -67,7 +69,9 @@ NOT_POSTED = "charges_not_posted"
 PROOF_ORDERS = 3
 PROOF_MIN_ORDERS = 1
 PROOF_DAYS = 30
-PROOF_REASONS = frozenset({"no_recent_orders", "order_not_found", "order_mismatch", "read_failed"})
+# The v2 reasons come only from the identity check of a book without such orders.
+PROOF_REASONS = frozenset({"no_recent_orders", "order_not_found", "order_mismatch", "read_failed",
+                           "v2_check_failed", "v2_account_mismatch"})
 # An order's charges are searched from its execution date (its booked date when
 # nothing executed) up to this many days on: enough for T+3 settlement plus weekends
 # and holidays, and bounded however old the order is.
@@ -111,6 +115,11 @@ def proof_orders(orders: dict, today: date, *, days: int = PROOF_DAYS,
             dated.append((created, order))
     dated.sort(key=lambda pair: pair[0], reverse=True)
     return [order for _, order in dated[:limit]]
+
+
+def has_proof_orders(orders: dict, today: date) -> bool:
+    """Whether the book can be proven with its own orders; if not, `no_recent_orders`."""
+    return len(proof_orders(orders, today)) >= PROOF_MIN_ORDERS
 
 
 def same_order(row: dict, order: dict) -> bool:
@@ -346,6 +355,9 @@ class IOLApiReaders:
     the session connected. Views carry that identity only after `prove` has passed,
     once per reader (one client session). A refusal is kept: later calls raise it
     again without spending requests.
+    `identity_check` returns the account identity read some other way. It is called at
+    most once, only when the book's orders fail with `no_recent_orders`, and must return
+    `account_id` exactly; an error or another identity is a refusal.
     The account endpoints are read on every reconciliation. An order read does not
     read positions: they name no account, the proof stands for the session.
     Lists need dates: open orders are looked up `open_order_days` back and an order
@@ -358,13 +370,15 @@ class IOLApiReaders:
 
     def __init__(self, *, account_id: str, book: dict, today: Callable[[], date] = art_today,
                  order_days: int = 10, open_order_days: int = 7, proof_days: int = PROOF_DAYS,
-                 proof_orders: int = PROOF_ORDERS):
+                 proof_orders: int = PROOF_ORDERS, identity_check: Callable[[], str] | None = None):
         if not isinstance(account_id, str) or not account_id.strip():
             raise ValueError("Account identity required")
         if not isinstance(book, dict):
             raise TypeError("The book's orders are required")
         if order_days < 1 or open_order_days < 1 or proof_days < 1 or proof_orders < PROOF_MIN_ORDERS:
             raise ValueError("Lookback windows must be positive")
+        if identity_check is not None and not callable(identity_check):
+            raise TypeError("The identity check must be callable")
         self.account_id = account_id
         self.book = deepcopy(book)
         # Booked date (Argentina) of each order IOL numbered.
@@ -373,14 +387,20 @@ class IOLApiReaders:
         self.today = today
         self.order_days, self.open_order_days = order_days, open_order_days
         self.proof_days, self.proof_orders = proof_days, proof_orders
+        self.identity_check = identity_check
         self.proof = None  # None: not tried yet; True: proven; otherwise the refusal reason
 
     def prove(self, client) -> str:
         """The configured identity once this session has proven it; AccountNotProven otherwise."""
         if self.proof is None:
             try:
-                prove_account(client, self.book, self.today(), days=self.proof_days,
-                              limit=self.proof_orders)
+                try:
+                    prove_account(client, self.book, self.today(), days=self.proof_days,
+                                  limit=self.proof_orders)
+                except AccountNotProven as exc:
+                    if exc.reason != "no_recent_orders" or self.identity_check is None:
+                        raise
+                    self._check_identity()
             except AccountNotProven as exc:
                 self.proof = exc.reason
                 raise
@@ -388,6 +408,16 @@ class IOLApiReaders:
         if self.proof is not True:
             raise AccountNotProven(self.proof)
         return self.account_id
+
+    def _check_identity(self) -> None:
+        try:
+            matched = self.identity_check() == self.account_id
+        except Exception as exc:
+            # The error can quote an answer or a URL: only its class name is logged.
+            LOG.warning("Account identity check failed: %s", type(exc).__name__)
+            raise AccountNotProven("v2_check_failed") from None
+        if not matched:
+            raise AccountNotProven("v2_account_mismatch")
 
     def account(self, client) -> AccountView:
         identity = self.prove(client)

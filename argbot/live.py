@@ -36,16 +36,19 @@ REFRESH_SLACK_SECONDS = 180
 IOLAPI_EXPERIMENTAL = (
     "broker_api is 'iolapi': the adapter for IOL's new API is EXPERIMENTAL and v2 stays the default. "
     "The new API names no account number, so the session must prove the configured account with "
-    "the state's own recent finished orders; a state without them stops (no_recent_orders) before "
-    "any reconciliation or order.")
+    "the state's own recent finished orders. A state without them needs one read-only v2 check of "
+    "account_id at each start. A failed proof stops the session before any reconciliation or order.")
 IOLAPI_PROOF_HELP = {
     "no_recent_orders": "the state holds no finished order with a broker number from the last {days} days, "
-                        "so this session cannot be shown to be the configured account. This is a known "
-                        "limit of the experimental iolapi adapter: run this state with broker_api v2, "
-                        "then switch on a new trading day with no open order and no position",
+                        "and no other identity check was available",
     "order_not_found": "a recent order of the state was not found in this session's account",
     "order_mismatch": "a recent order of the state differs in this session's account",
     "read_failed": "the orders needed for the proof could not be read",
+    "v2_check_failed": "the state holds no finished order with a broker number from the last {days} days, "
+                       "and the read-only v2 check of account_id could not be completed. The session needs "
+                       "v2 to be reachable until the state has such an order",
+    "v2_account_mismatch": "the state holds no finished order with a broker number from the last {days} days, "
+                           "and v2 reports another account than account_id",
 }
 
 
@@ -91,7 +94,7 @@ def broker_api(cfg) -> str:
 
 
 def _iolapi():
-    """The new API's modules. A session that asked for iolapi never falls back to v2."""
+    """The new API's modules. A session that asked for iolapi never trades through v2."""
     import importlib
 
     from argbot.execution import ExecutionBlocked
@@ -120,6 +123,21 @@ def refresh_margin(cfg) -> int:
     return cfg.get("poll_seconds", 300) + REFRESH_SLACK_SECONDS
 
 
+def v2_identity(http, user, password) -> str:
+    """The identity v2 reports for these credentials: a login and one estadocuenta read.
+
+    The only use of v2 in an iolapi session. Its client stays inside this function, so
+    neither the broker nor the market can reach it, and its tokens are kept in memory
+    only. `http` is the session's client: its budget counts both requests."""
+    from argbot.brokers.iol.adapter import NoReplayIOLClient
+    from argbot.brokers.iol.auth import IOLAuth
+    from argbot.brokers.iol.readers import account_identity
+
+    LOG.info("No recent finished order in the state: checking account_id with one read-only v2 read.")
+    client = NoReplayIOLClient(auth=IOLAuth(user, password, env="production", http_client=http), http_client=http)
+    return account_identity(client.get_estado_cuenta())[0]
+
+
 def connect(cfg, http, user=None, password=None, *, book=None):
     """Client and broker of the configured API, both over the session's HTTP client.
     Sends no request.
@@ -127,12 +145,14 @@ def connect(cfg, http, user=None, password=None, *, book=None):
     v2 reads IOL_USERNAME / IOL_PASSWORD itself when `user`/`password` are None. The new
     API names no account number: its readers carry the configured account_id only after
     `prove_account` has found the recent order numbers of `book` (the controller's
-    orders) in this session's account."""
+    orders) in this session's account or, only for a book without any, after v2 has
+    reported that same account_id (`v2_identity`)."""
     if broker_api(cfg) == "iolapi":
         iolapi, iolapi_readers, _ = _iolapi()
         auth = iolapi.IOLApiAuth(user, password, http_client=http, refresh_margin=refresh_margin(cfg))
         client = iolapi.IOLApiClient(auth, http)
-        readers = iolapi_readers.IOLApiReaders(account_id=cfg["account_id"], book=book or {})
+        readers = iolapi_readers.IOLApiReaders(account_id=cfg["account_id"], book=book or {},
+                                               identity_check=lambda: v2_identity(http, user, password))
         return client, iolapi.IOLApiExecutionBroker(client, read_order=readers.order,
                                                     read_account=readers.account,
                                                     prove_account=readers.prove)
@@ -148,8 +168,9 @@ def connect(cfg, http, user=None, password=None, *, book=None):
 
 def prove_account(cfg, broker) -> None:
     """New API: the session proves it is the configured account before its first account
-    or order read; AccountNotProven (a fixed reason, never a number) otherwise. v2 reads
-    its identity on every account read, so there is nothing to do."""
+    or order read; AccountNotProven (a fixed reason, never a number) otherwise. Once
+    proven, later calls in the session send nothing. v2 reads its identity on every
+    account read, so there is nothing to do."""
     if broker_api(cfg) != "iolapi":
         return
     _, iolapi_readers, _ = _iolapi()
@@ -157,7 +178,7 @@ def prove_account(cfg, broker) -> None:
         broker.prove_account()
     except iolapi_readers.AccountNotProven as exc:
         help_text = IOLAPI_PROOF_HELP.get(exc.reason, "")
-        LOG.error("iolapi account proof refused (%s): %s. Nothing was sent.", exc.reason,
+        LOG.error("iolapi account proof refused (%s): %s. No order was sent.", exc.reason,
                   help_text.format(days=iolapi_readers.PROOF_DAYS))
         raise
 
@@ -222,8 +243,10 @@ def run_live_iol(config_path: Path, state_dir: Path, *, environ=None, ask=input,
     """One admitted session against IOL. Credentials come from IOL_USERNAME / IOL_PASSWORD.
 
     broker_api in the configuration picks one whole API for the session: v2 (the default,
-    also when absent) or the experimental new API, iolapi. A session never mixes them and
-    an iolapi session never falls back to v2: anything it needs that is missing stops it.
+    also when absent) or the experimental new API, iolapi. Market data, account reads and
+    orders all use that API, and an iolapi session never falls back to v2: anything it needs
+    that is missing stops it. Its one use of v2 is the read-only identity check of a state
+    without recent finished orders.
     A state changes API only through switch_broker_api, checked before any request.
     """
     require_live_opt_in(environ=environ, ask=ask, interactive=interactive)
@@ -247,7 +270,7 @@ def run_live_iol(config_path: Path, state_dir: Path, *, environ=None, ask=input,
     user = password = None
     if api == "iolapi":
         LOG.warning(IOLAPI_EXPERIMENTAL)
-        _iolapi()
+        _, iolapi_readers, _ = _iolapi()
         user, password = iolapi_credentials(environ)
     day = today or datetime.now(timezone.utc).astimezone(ART).date()
     # Before the state folder, the clock check and any login.
@@ -288,13 +311,19 @@ def run_live_iol(config_path: Path, state_dir: Path, *, environ=None, ask=input,
             account = controller.broker.account()
             if account.account_id != cfg["account_id"]:
                 raise ExecutionBlocked("account_id in the configuration does not match the broker account")
+        elif not iolapi_readers.has_proof_orders(controller.state["orders"], iolapi_readers.art_today()):
+            # The state's orders cannot prove the account, so v2 must confirm account_id,
+            # before the candidate exists as on v2. The result is never saved: every start
+            # repeats this until the state has a recent finished order.
+            prove_account(cfg, controller.broker)
         bot = Candidate(controller, market(cfg, client, budget), cfg, clock=pc_clock, exchange=exchange,
                         broker_api=api)
         bot.start_session(day, previous, clock_evidence=evidence)
         # The new API's readers carry the configured account_id itself, so comparing it
         # proves nothing. The session proves the account with the state's own recent
         # order numbers instead, after the admission (which needs fresh clock evidence)
-        # and before the first reconciliation and any order.
+        # and before the first reconciliation and any order. After the v2 check above,
+        # this call sends nothing.
         prove_account(cfg, controller.broker)
         if not controller.reconcile() and not controller.exits_only:
             raise ExecutionBlocked("Startup reconciliation failed")
