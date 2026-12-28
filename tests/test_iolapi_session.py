@@ -6,7 +6,8 @@ over httpx.MockTransport, on the simulator's clock: login, account proof, quotes
 buy whose charges post late, a stop sale and the reconciliations between them. Partly
 filled orders without posted charges are completed and cancelled the same way. The
 book is seeded with one finished order the simulator knows by its number, so the proof
-can pass (a fresh book cannot be proven: the documented limit of the adapter).
+can pass. A fresh book is proven by a read-only v2 identity check instead, answered here
+by a small v2 stand-in in front of the simulator.
 
 No socket, no credentials, no real order. Every symbol, account, order number and
 amount here is invented.
@@ -76,13 +77,13 @@ def prepare(tmp_path, cfg, api, *, seed=True):
 
 
 @contextmanager
-def session(cfg, state, api):
+def session(cfg, state, api, handle=None):
     """What run_live_iol builds for iolapi, over the simulator and on its clock."""
     day = api.today()
     end = session_end(cfg)
     with ExecutionController(state, cfg["account_id"], None) as controller:
         budget = SessionBudget(controller, day, *session_limits(cfg), now=api.clock)
-        transport = BudgetTransport(httpx.MockTransport(api.handle), budget,
+        transport = BudgetTransport(httpx.MockTransport(handle or api.handle), budget,
                                     before_send=lambda r: live.guard_request(r, controller, day, now=api.clock(),
                                                                              quote_now=api.clock, end=end))
         with httpx.Client(transport=transport, timeout=25, follow_redirects=False) as http:
@@ -162,17 +163,67 @@ def test_the_simulator_refuses_a_replay_a_missing_token_and_a_wrong_password():
 
 # -- a whole session --------------------------------------------------------------------
 
-def test_a_fresh_book_is_not_proven_and_nothing_is_sent(tmp_path, monkeypatch):
+def with_v2(api, number, asked):
+    """The simulator plus v2's login and account read, the only v2 requests allowed."""
+    def handle(request):
+        if request.url.host != "api.invertironline.com":
+            return api.handle(request)
+        asked.append((request.method, request.url.path))
+        if asked[-1] == ("POST", "/token"):
+            return httpx.Response(200, json={"access_token": "v2", "refresh_token": "v2-r", "expires_in": 1200})
+        assert asked[-1] == ("GET", "/api/v2/estadocuenta")
+        return httpx.Response(200, json={"cuentas": [{
+            "numero": number, "tipo": "inversion_Argentina_Pesos", "moneda": "peso_Argentino",
+            "estado": "operable"}]})
+    return handle
+
+
+def test_a_fresh_book_on_another_v2_account_is_refused_and_the_new_api_gets_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(socket, "create_connection", lambda *a, **k: pytest.fail("real socket"))
     cfg = session_config(tmp_path)
-    api = simulator()
+    api, asked = simulator(), []
     state = prepare(tmp_path, cfg, api, seed=False)
-    with session(cfg, state, api) as (controller, client, budget, readers):
+    with session(cfg, state, api, with_v2(api, "900002", asked)) as (controller, client, budget, readers):
         with pytest.raises(AccountNotProven) as caught:
             live.prove_account(cfg, controller.broker)
-        assert caught.value.reason == "no_recent_orders"
+        assert caught.value.reason == "v2_account_mismatch"
         assert controller.reconcile() is False and controller.failure == "AccountNotProven"
+    assert asked == [("POST", "/token"), ("GET", "/api/v2/estadocuenta")]  # the refusal is kept
     assert api.calls == [] and api.writes == []  # not even a login
+
+
+def test_a_fresh_book_buys_after_v2_check_and_later_proves_itself_with_its_own_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: pytest.fail("real socket"))
+    number = f"900001-{tmp_path}"
+    cfg = dict(session_config(tmp_path), account_id="IOL:inversion_Argentina_Pesos:" + number)
+    api, asked = simulator(), []
+    state = prepare(tmp_path, cfg, api, seed=False)
+    with session(cfg, state, api, with_v2(api, number, asked)) as (controller, client, budget, readers):
+        # As run_live_iol for a book without recent orders: the v2 check comes first.
+        live.prove_account(cfg, controller.broker)
+        assert len(asked) == 2 and api.calls == []
+        bot = Candidate(controller, live.market(cfg, client, budget), cfg, clock=api.clock, broker_api="iolapi")
+        admit(bot, api)
+        live.prove_account(cfg, controller.broker)
+        assert controller.reconcile() is True, diagnostics(bot, controller, api)
+        bot.cycle()
+        ((method, bought, side),) = [w[:3] for w in api.writes]
+        assert (method, side) == ("POST", "BUY"), diagnostics(bot, controller, api)
+        api.now += timedelta(minutes=5)
+        api.fill(bought)
+        bot.cycle()
+        assert controller.state["positions"]["AAA"]["quantity"] == api.positions["AAA"]
+        assert len(asked) == 2  # once per session, whatever is read or sent later
+        assert controller.state["http_budget"]["used"] == api.requests + 2
+        text = json.dumps(controller.state).lower()
+        assert not [word for word in ("proof", "proven\"", "identity", number) if word in text]  # never saved
+
+    # The next start has a recent finished order: it proves the account, v2 is not asked.
+    api.lookups.clear()
+    with session(cfg, state, api, with_v2(api, number, asked)) as (controller, client, budget, readers):
+        live.prove_account(cfg, controller.broker)
+        assert readers.proof is True and controller.reconcile() is True
+    assert len(asked) == 2 and api.lookups[0] == bought and api.unexpected == []
 
 
 def test_an_offline_iolapi_session_proves_the_account_buys_and_stops_out(tmp_path, monkeypatch, caplog):

@@ -5,6 +5,7 @@ HTTP goes through httpx.MockTransport or a fake client. Every symbol, account, o
 number, amount and date here is invented.
 """
 import logging
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -13,7 +14,7 @@ import pytest
 
 from argbot.brokers.iol.iolapi import IOLApiClient, IOLApiExecutionBroker
 from argbot.brokers.iol.iolapi_readers import (ART, CASH_BASIS, CHARGE_DAYS, NOT_POSTED, PROOF_DAYS,
-                                               PROOF_ORDERS, AccountNotProven, IOLApiReaders,
+                                               PROOF_ORDERS, AccountNotProven, IOLApiReaders, has_proof_orders,
                                                normalize_account, normalize_order, proof_orders,
                                                prove_account, refusal_diagnosis, signed, t1_cash)
 from argbot.execution import AccountView, ExecutionBlocked, ExecutionController
@@ -353,8 +354,8 @@ def only(number, edit):
     return lambda n, rows: edit(rows) if n == number else rows
 
 
-def readers_for(orders, today=TODAY):
-    return IOLApiReaders(account_id=ACCOUNT, book=orders, today=lambda: today)
+def readers_for(orders, today=TODAY, **over):
+    return IOLApiReaders(account_id=ACCOUNT, book=orders, today=lambda: today, **over)
 
 
 def test_proof_checks_the_three_newest_numbered_orders_from_their_own_dates():
@@ -423,7 +424,7 @@ def test_readers_carry_the_configured_identity_only_after_the_proof():
 def test_mismatch_refuses_and_nothing_falls_back(change, reason):
     orders, seen = recent_book(), []
     client, http = client_for(answering(orders, change=change, seen=seen))
-    readers = readers_for(orders)
+    readers = readers_for(orders, identity_check=lambda: pytest.fail("the identity check was called"))
     with http:
         with pytest.raises(AccountNotProven) as caught:
             readers.prove(client)
@@ -436,20 +437,75 @@ def test_mismatch_refuses_and_nothing_falls_back(change, reason):
     assert caught.value.reason == reason and len(seen) == sent
 
 
-@pytest.mark.parametrize("orders", [
+UNPROVABLE = [
     {},
     book(book_order("L1", None, "2030-03-15T14:05:00+00:00", state="rejected")),
     book(book_order("L1", "770001", "2030-01-10T14:00:00+00:00")),
     book(book_order("L1", "770001", "2030-03-15T14:05:00+00:00", state="open")),
-])
+]
+
+
+@pytest.mark.parametrize("orders", UNPROVABLE)
 def test_no_recent_orders_refuses_without_any_request(orders):
-    """The documented limit of the experimental adapter: a fresh book cannot be proven."""
+    """Without an identity check, a book with no recent finished order cannot be proven."""
+    assert not has_proof_orders(orders, TODAY) and has_proof_orders(recent_book(), TODAY)
     client, http = client_for(lambda request: pytest.fail("no request without a known order"))
     readers = readers_for(orders)
     with http:
         for call in (lambda: readers.account(client), lambda: readers.order(client, "770001")):
             with pytest.raises(AccountNotProven, match="no_recent_orders"):
                 call()
+
+
+@pytest.mark.parametrize("orders", UNPROVABLE)
+def test_no_recent_orders_accepts_the_identity_check_once_per_reader(orders):
+    checks = []
+    client, http = client_for(lambda request: pytest.fail("the proof itself sends nothing here"))
+    before = deepcopy(orders)
+    readers = readers_for(orders, identity_check=lambda: checks.append(1) or ACCOUNT)
+    with http:
+        assert readers.prove(client) == readers.prove(client) == ACCOUNT
+        assert checks == [1] and orders == before
+        # Another session's readers start unproven: they check again.
+        readers_for(orders, identity_check=lambda: checks.append(2) or ACCOUNT).prove(client)
+    assert checks == [1, 2]
+
+
+def failing_check():
+    raise RuntimeError("account 900001 order 770101")
+
+
+@pytest.mark.parametrize("check,reason", [
+    (failing_check, "v2_check_failed"),
+    (lambda: ACCOUNT + "2", "v2_account_mismatch"),
+    (lambda: "900001", "v2_account_mismatch"),
+    (lambda: None, "v2_account_mismatch"),
+    (lambda: True, "v2_account_mismatch"),
+])
+def test_a_failed_identity_check_refuses_every_view_and_names_no_number(caplog, check, reason):
+    caplog.set_level(logging.DEBUG)
+    checks = []
+    client, http = client_for(lambda request: pytest.fail("no request after a refusal"))
+    readers = readers_for({}, identity_check=lambda: checks.append(1) or check())
+    refusals = []
+    with http:
+        for call in (lambda: readers.prove(client), lambda: readers.account(client),
+                     lambda: readers.order(client, "770001")):
+            with pytest.raises(AccountNotProven) as caught:
+                call()
+            refusals.append(caught.value)
+    assert [r.reason for r in refusals] == [reason] * 3 and checks == [1]
+    assert all(r.__cause__ is None for r in refusals)
+    texts = [str(r) + repr(r) for r in refusals] + [r.getMessage() for r in caplog.records]
+    assert not [text for text in texts if any(secret in text for secret in SECRETS)]
+
+
+def test_recent_orders_prove_the_account_without_the_identity_check():
+    orders = recent_book()
+    client, http = client_for(answering(orders))
+    readers = readers_for(orders, identity_check=lambda: pytest.fail("the identity check was called"))
+    with http:
+        assert readers.prove(client) == ACCOUNT
 
 
 def test_readers_need_the_identity_the_book_and_positive_windows():
@@ -459,6 +515,8 @@ def test_readers_need_the_identity_the_book_and_positive_windows():
         IOLApiReaders(account_id=ACCOUNT, book=None)
     with pytest.raises(ValueError):
         IOLApiReaders(account_id=ACCOUNT, book={}, order_days=0)
+    with pytest.raises(TypeError):
+        IOLApiReaders(account_id=ACCOUNT, book={}, identity_check=ACCOUNT)
     with pytest.raises(ValueError):
         AccountNotProven("some_other_reason")
 
@@ -477,7 +535,7 @@ def offline(request):
 ])
 def test_read_failure_refuses(respond):
     client, http = client_for(respond)
-    readers = readers_for(recent_book())
+    readers = readers_for(recent_book(), identity_check=lambda: pytest.fail("the identity check was called"))
     with http:
         with pytest.raises(AccountNotProven, match="read_failed"):
             readers.prove(client)

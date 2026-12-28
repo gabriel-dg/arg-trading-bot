@@ -506,7 +506,7 @@ Watch it yourself.
 default and the one the steps above describe. `iolapi` (`iolapi.py`, `iolapi_readers.py`
 and `iolapi_market.py`) talks to IOL's newer API (`api.iolinversiones.com`, login at
 `/auth/token`). It is **experimental**: it is published to be read and tested offline, and
-it has a known limit on account identity, described below. Keep v2 for live use.
+it cannot always confirm the account without v2, as described below. Keep v2 for live use.
 
 **Turning it on.** Set `"broker_api": "iolapi"` in the strategy config (see Operating
 keys). An existing state folder changes API only as described in "Switching a state from
@@ -514,8 +514,10 @@ v2 to iolapi" below. Credentials come from `IOL_USERNAME` and
 `IOL_PASSWORD`, as with v2. `argbot live` checks both before the trading-day check, the
 clock check or any connection, and stops if one is missing. Both live gates
 (`LIVE_TRADING=true` and the typed phrase) still apply, and the session logs a warning that
-the adapter is experimental. A session uses one API for its whole life: if the `iolapi`
-adapter cannot be loaded, the session stops and never falls back to v2.
+the adapter is experimental. A session uses one API for its market data, account reads and
+orders: if the `iolapi` adapter cannot be loaded, the session stops and never falls back to
+v2. The only v2 requests an `iolapi` session can make are the read-only identity check
+described next.
 
 **Account identity.** The new API reports no account number, so it cannot confirm
 `account_id` the way v2 does. `account_id` keeps its v2 form and stays the key of the
@@ -524,15 +526,31 @@ configured account with the state's own orders: it takes up to 3 of the most rec
 finished orders that have a broker number and were created in the last 30 days, looks each
 one up, and requires its number, symbol, side, quantity and limit to match. The proof runs
 after the session start (login and daily history reads) and before the first
-reconciliation or order. A state without such orders stops with `no_recent_orders`; the
-other reasons are `order_not_found`, `order_mismatch` and `read_failed`. Logs and errors
-name the reason only, never an account or order number. In those cases, use v2.
+reconciliation or order. If it fails, the session stops with `order_not_found`,
+`order_mismatch` or `read_failed`, and v2 is not asked.
 
-A new state folder has no orders to prove, so an `iolapi` session cannot start from one.
+A new state folder, or a state with no such order in the last 30 days, has nothing to look
+up (`no_recent_orders`). Only then, the session asks v2 which account the credentials belong
+to: one v2 login and one read of `estadocuenta`, with the same `IOL_USERNAME` and
+`IOL_PASSWORD`, before anything is requested from the new API. The identity v2 reports must
+equal `account_id`, so a new state folder can start on `iolapi`.
+
+- **v2 must be reachable.** A failed login or read stops the session with `v2_check_failed`,
+  and another account stops it with `v2_account_mismatch`. This also applies to a state that
+  holds a position: until the session can start, its stops are not checked.
+- **It repeats at every start** until the state has a recent finished order of its own. The
+  result is never saved in the state.
+- **It counts against the session's request budget**, and its login against the cap of 6
+  password logins, so each such start uses two of them.
+- **It assumes that one login reaches the same account on both APIs.** The new API gives no
+  way to check that.
+
+Logs and errors name the reason only, never an account or order number, a token or a
+credential.
 
 **Switching a state from v2 to iolapi.** A state folder is bound to the configuration it
-was created with, except for `broker_api`, which the configuration hash ignores. To use
-`iolapi`, start on v2 and switch later:
+was created with, except for `broker_api`, which the configuration hash ignores. To move an
+existing v2 state to `iolapi`:
 
 1. Run the state on v2 until every order is finished and the bot holds no position.
 2. On a later trading day, before any session of that state starts that day, change only
@@ -547,13 +565,13 @@ was created with, except for `broker_api`, which the configuration hash ignores.
 An allowed switch is recorded in the state: the strategy record gets `broker_api` and an
 entry in `broker_api_changes` (from, to and time), and one ledger event carries the same
 change. Every session records the API it runs on. The state's finished v2 orders are then
-the ones the account proof looks up, so they must be from the last 30 days. Switching back
-to v2 follows the same rules.
+the ones the account proof looks up. If none is from the last 30 days, the session needs the
+read-only v2 identity check described above. Switching back to v2 follows the same rules.
 
 A v2 state can switch only with `count_trades_from_shares` off, meaning absent: v2 refuses
 the key set to `true`, and the hash still counts it, so adding it even as `false` blocks
-the state. Turning it on later needs a new state folder, and a new state folder cannot
-pass the account proof (`no_recent_orders`).
+the state. Turning it on later needs a new state folder, which starts with the read-only v2
+identity check.
 
 **Trade count.** The new API's quotes have no trade count. With
 `"count_trades_from_shares": true` (only with `iolapi`), the shares traded
@@ -572,8 +590,8 @@ established, so the check stays strict.
 **Request budget.** A quote takes two requests (the quote and the order book) where v2
 used one, plus one asset read per symbol. Keep `http_session_budget` and
 `http_management_reserve` at their v2-sized values: an `iolapi` session doubles both. The
-cap of 6 password logins per session also applies to the new login (`/auth/token`);
-token refreshes do not count against it.
+cap of 6 password logins per session also applies to the new login (`/auth/token`), and it
+is shared with the login of the v2 identity check; token refreshes do not count against it.
 
 **Logs.** httpx logs each request's full URL, and an order lookup on the new API carries
 the order number there. `argbot live` sets the `httpx` and `httpcore` loggers and the IOL
@@ -615,8 +633,8 @@ number, a 409 on a repeated idempotency key and instruments with a minimum quant
 It does not imitate rate limits, and it is not wired to any command.
 `tests/test_iolapi_session.py` uses it for an end-to-end session over the live wiring: the
 account proof, a buy, a fill whose charges post late, and a stop sale. It also covers partly
-filled orders that complete or are cancelled, and checks that, for a state with no recent
-orders, the proof fails without sending any lookup.
+filled orders that complete or are cancelled, and a new state folder: it starts after the v2
+identity check, is refused on another account, and later proves itself with its own order.
 `tests/test_iolapi_switch.py` runs a state on v2's offline simulator, switches it on the
 next trading day and continues on `SyntheticNewAPI`. It also covers each refused switch and
 the configuration hash. The other `tests/test_iolapi*.py` files cover the client, token refresh, readers, market data,

@@ -3,7 +3,8 @@
 The experimental new API (iolapi) never falls back to v2: whatever it needs that is
 missing stops the session. It proves the configured account before the first
 reconciliation and any order, and runs with the HTTP libraries silenced (httpx logs
-whole URLs, transaction_id included).
+whole URLs, transaction_id included). Only a state without recent finished orders asks
+v2, once per session and read-only, which account the credentials belong to.
 
 Offline: httpx.MockTransport, a stub candidate, a synthetic clock. Every symbol, account,
 order number and amount here is invented.
@@ -27,7 +28,7 @@ from argbot.brokers.iol.adapter import IOLExecutionBroker, NoReplayIOLClient
 from argbot.brokers.iol.exceptions import IOLAuthError
 from argbot.brokers.iol.iolapi import IOLApiClient, IOLApiExecutionBroker
 from argbot.brokers.iol.iolapi_market import IOLApiMarket
-from argbot.brokers.iol.iolapi_readers import AccountNotProven, art_today
+from argbot.brokers.iol.iolapi_readers import PROOF_REASONS, AccountNotProven, art_today
 from argbot.brokers.iol.market import IOLMarket
 from argbot.execution import ExecutionBlocked, ExecutionController
 from argbot.market import quote as validate_quote
@@ -39,6 +40,9 @@ ENV = {"LIVE_TRADING": "true", "IOL_USERNAME": "fictional-user", "IOL_PASSWORD":
 BALANCES = "/broker/accounts/AR/balances"
 POSITIONS = "/broker/accounts/AR/positions"
 SECRETS = (NUMBERS[0], "900001")
+V2_HOST = "api.invertironline.com"
+V2_SECRETS = ("v2-access-secret", "v2-refresh-secret", "fictional-user", "fictional-pass")
+ACCOUNT_PREFIX = "IOL:inversion_Argentina_Pesos:"
 # Not the root logger: pytest swaps its own handlers there between test phases.
 LOGGERS = live.API_LOGGERS + ("httpcore.http11", "argbot.brokers.iol.auth_events", "argbot.live", "argbot")
 
@@ -231,15 +235,16 @@ def recent_order():
     return book_order("L1", NUMBERS[0], created, state="cancelled")
 
 
-def wire(tmp_path, monkeypatch, respond, *, orders=None, **over):
+def wire(tmp_path, monkeypatch, respond, *, orders=None, account=None, prepared=True, **over):
     """Everything run_live_iol touches besides the broker, offline. Returns the config
     path, the state folder and the log of candidate and reconciliation calls."""
-    cfg = config(f"synthetic-live:{tmp_path}", **over)
+    cfg = config(account or f"synthetic-live:{tmp_path}", **over)
     path = tmp_path / "strategy.json"
     path.write_text(json.dumps(cfg), encoding="utf-8")
     state = tmp_path / "state"
-    ExecutionController.prepare(state, cfg["account_id"], cash=cfg["assigned_capital"],
-                                fee_reserve=cfg["fee_reserve"])
+    if prepared:
+        ExecutionController.prepare(state, cfg["account_id"], cash=cfg["assigned_capital"],
+                                    fee_reserve=cfg["fee_reserve"])
     if orders:
         file = state / "execution-state.json"
         data = json.loads(file.read_text(encoding="utf-8"))["state"]
@@ -303,37 +308,33 @@ def test_the_gates_still_refuse_an_iolapi_configuration(tmp_path, monkeypatch, c
     assert live_messages(caplog, logging.WARNING) == []  # the configuration was never read
 
 
-@pytest.mark.parametrize("numbered,answer,reason", [
-    (False, None, "no_recent_orders"),
-    (True, "empty", "order_not_found"),
-    (True, "other", "order_mismatch"),
-    (True, "error", "read_failed"),
+@pytest.mark.parametrize("answer,reason", [
+    ("empty", "order_not_found"),
+    ("other", "order_mismatch"),
+    ("error", "read_failed"),
 ])
-def test_a_failed_proof_stops_before_any_reconciliation_or_order(tmp_path, monkeypatch, caplog, numbered,
-                                                                 answer, reason):
+def test_a_failed_proof_stops_before_any_reconciliation_or_order(tmp_path, monkeypatch, caplog, answer, reason):
     caplog.set_level(logging.DEBUG)
     order = recent_order()
     seen = []
 
     def respond(request):
         seen.append((request.method, request.url.path))
+        assert request.url.host != V2_HOST
         if request.url.path == "/auth/token":
             return token_response()
         if answer == "error":
             return httpx.Response(503, text="account 900001 order " + NUMBERS[0])
         return listing([] if answer == "empty" else [row_for(order, symbol="ZZZ", status="cancelled")])
-    path, state, calls = wire(tmp_path, monkeypatch, respond, orders=book(order) if numbered else None,
-                              broker_api="iolapi")
+    path, state, calls = wire(tmp_path, monkeypatch, respond, orders=book(order), broker_api="iolapi")
     with pytest.raises(AccountNotProven) as caught:
         run(path, state)
     assert caught.value.reason == reason
     assert calls == [("candidate", "IOLApiExecutionBroker", "IOLApiMarket"), "start_session"]
     # A login and one proof lookup at most: no account read, no order, nothing from v2.
-    assert seen == ([("POST", "/auth/token"), ("GET", OPS)] if numbered else [])
+    assert seen == [("POST", "/auth/token"), ("GET", OPS)]
     errors = live_messages(caplog, logging.ERROR)
     assert len(errors) == 1 and reason in errors[0]
-    if reason == "no_recent_orders":
-        assert "experimental" in errors[0] and "broker_api v2" in errors[0]
     texts = [str(caught.value), repr(caught.value)] + [r.getMessage() for r in caplog.records]
     assert not [t for t in texts if any(secret in t for secret in SECRETS)]
 
@@ -344,6 +345,7 @@ def test_the_proof_passes_before_the_first_reconciliation(tmp_path, monkeypatch,
     seen = []
 
     def respond(request):
+        assert request.url.host != V2_HOST  # recent orders prove the account: v2 is not asked
         path = request.url.path
         proof = path == OPS and "transaction_id" in request.url.params
         seen.append("proof" if proof else path)
@@ -371,6 +373,167 @@ def test_the_proof_passes_before_the_first_reconciliation(tmp_path, monkeypatch,
     warnings = live_messages(caplog, logging.WARNING)
     assert warnings == [live.IOLAPI_EXPERIMENTAL] and "EXPERIMENTAL" in warnings[0]
     assert not [r for r in caplog.records if NUMBERS[0] in r.getMessage()]  # httpx stayed silent
+
+
+# -- a state without recent finished orders: one read-only v2 identity check ----------------
+
+def v2_account(number):
+    return {"cuentas": [{"numero": number, "tipo": "inversion_Argentina_Pesos", "moneda": "peso_Argentino",
+                         "estado": "operable", "saldos": []}]}
+
+
+def v2_token():
+    return httpx.Response(200, json={"access_token": "v2-access-secret", "refresh_token": "v2-refresh-secret",
+                                     "expires_in": 1200, "token_type": "bearer"})
+
+
+def v2_responder(number, seen, v2=None):
+    """Both APIs for an account with no order yet. `v2` replaces v2's answers."""
+    def respond(request):
+        path = request.url.path
+        seen.append((request.url.host, request.method, path))
+        if request.url.host == V2_HOST:
+            changed = v2(request) if v2 else None
+            if changed is not None:
+                return changed
+            if (request.method, path) == ("POST", "/token"):
+                return v2_token()
+            if (request.method, path) == ("GET", "/api/v2/estadocuenta"):
+                assert request.headers["Authorization"] == "bearer v2-access-secret"
+                return httpx.Response(200, json=v2_account(number))
+            raise AssertionError("unexpected v2 request")
+        if path == "/auth/token":
+            return token_response()
+        if path == BALANCES:
+            return httpx.Response(200, json=envelope(balances(t0="100000", t1="0")))
+        if path == POSITIONS:
+            return httpx.Response(200, json=envelope(positions()))
+        if path == OPS and request.url.params["state"] == "pending":
+            return listing([])
+        raise AssertionError("unexpected request")
+    return respond
+
+
+def old_order(days=31):
+    created = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    return book_order("L1", NUMBERS[0], created, state="cancelled")
+
+
+V2_CHECK = [(V2_HOST, "POST", "/token"), (V2_HOST, "GET", "/api/v2/estadocuenta")]
+IOLAPI_START = [("POST", "/auth/token"), ("GET", BALANCES), ("GET", POSITIONS), ("GET", OPS)]
+
+
+@pytest.mark.parametrize("case", ["new_folder", "no_orders", "old_order"])
+def test_a_state_without_recent_orders_starts_after_a_matching_v2_check(tmp_path, monkeypatch, caplog, case):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("IOL_ENV", "sandbox")  # live ignores it: v2's production host is used
+    number, seen = f"900001-{tmp_path}", []
+    path, state, calls = wire(tmp_path, monkeypatch, v2_responder(number, seen), prepared=case != "new_folder",
+                              orders=book(old_order()) if case == "old_order" else None,
+                              account=ACCOUNT_PREFIX + number, broker_api="iolapi")
+    checked_before_the_candidate = []
+    stub = candidate.Candidate
+
+    def build(*args, **kwargs):
+        checked_before_the_candidate.append(list(seen))
+        return stub(*args, **kwargs)
+    monkeypatch.setattr(candidate, "Candidate", build)
+    assert (state / "execution-state.json").exists() is (case != "new_folder")
+    run(path, state)
+    assert checked_before_the_candidate == [V2_CHECK]
+    assert seen[:2] == V2_CHECK and [r[1:] for r in seen[2:]] == IOLAPI_START
+    assert V2_HOST not in [host for host, _, _ in seen[2:]]
+    assert calls == [("candidate", "IOLApiExecutionBroker", "IOLApiMarket"), "start_session", "reconcile",
+                     "run_session"]
+    counter = budget_of(state)
+    assert (counter["used"], counter["password_grants"]) == (6, 2)  # v2's two requests are counted too
+
+    # Nothing about the check is saved, so the next session of the same state repeats it.
+    first = saved(state)
+    seen.clear()
+    run(path, state)
+    assert seen[:2] == V2_CHECK
+    second = saved(state)
+    assert set(first) == set(second) and first["orders"] == second["orders"]
+    assert set(first) - {"http_budget"} == plain_state_keys(tmp_path, monkeypatch)
+    assert set(first["http_budget"]) == {"day", "total", "reserve", "used", "market_data", "password_grants"}
+    texts = [r.getMessage() for r in caplog.records] + [json.dumps(first)]
+    assert not [t for t in texts if any(s in t for s in SECRETS[1:] + V2_SECRETS)]
+
+
+def saved(state):
+    return json.loads((state / "execution-state.json").read_text(encoding="utf-8"))["state"]
+
+
+def plain_state_keys(tmp_path, monkeypatch):
+    """The keys of a state proven by its own recent order: a v2 check must add none."""
+    folder = tmp_path / "plain"
+    folder.mkdir()
+    order = recent_order()
+
+    def respond(request):
+        assert request.url.host != V2_HOST
+        path = request.url.path
+        if path == "/auth/token":
+            return token_response()
+        if path == OPS:
+            return listing([row_for(order, status="cancelled")] if "transaction_id" in request.url.params else [])
+        return httpx.Response(200, json=envelope(balances(t0="100000", t1="0") if path == BALANCES
+                                                 else positions()))
+    path, state, _ = wire(folder, monkeypatch, respond, orders=book(order), broker_api="iolapi")
+    run(path, state)
+    return set(saved(state)) - {"http_budget"}
+
+
+def refuse_network(request):
+    raise httpx.ConnectError("offline 900001 fictional-pass", request=request)
+
+
+def at(path, answer):
+    return lambda request: answer(request) if request.url.path == path else None
+
+
+LEAKY = "account 900001 order " + NUMBERS[0] + " fictional-user fictional-pass v2-access-secret"
+
+
+@pytest.mark.parametrize("v2,reason", [
+    (at("/token", lambda r: httpx.Response(400, text=LEAKY)), "v2_check_failed"),
+    (at("/token", lambda r: httpx.Response(503, text=LEAKY)), "v2_check_failed"),
+    (at("/token", lambda r: httpx.Response(200, text=LEAKY)), "v2_check_failed"),
+    (at("/token", refuse_network), "v2_check_failed"),
+    (at("/api/v2/estadocuenta", lambda r: httpx.Response(401, text=LEAKY)), "v2_check_failed"),
+    (at("/api/v2/estadocuenta", lambda r: httpx.Response(503, text=LEAKY)), "v2_check_failed"),
+    (at("/api/v2/estadocuenta", lambda r: httpx.Response(200, text=LEAKY)), "v2_check_failed"),
+    (at("/api/v2/estadocuenta", lambda r: httpx.Response(200, json={"cuentas": []})), "v2_check_failed"),
+    (at("/api/v2/estadocuenta", refuse_network), "v2_check_failed"),
+    (at("/api/v2/estadocuenta", lambda r: httpx.Response(200, json=v2_account("9000012"))), "v2_account_mismatch"),
+])
+@pytest.mark.parametrize("stale", [False, True])
+def test_a_failed_or_mismatched_v2_check_stops_before_the_candidate(tmp_path, monkeypatch, caplog, v2, reason, stale):
+    caplog.set_level(logging.DEBUG)
+    number, seen = f"900001-{tmp_path}", []
+    path, state, calls = wire(tmp_path, monkeypatch, v2_responder(number, seen, v2),
+                              orders=book(old_order()) if stale else None,
+                              account=ACCOUNT_PREFIX + number, broker_api="iolapi")
+    before = saved(state)
+    with pytest.raises(AccountNotProven) as caught:
+        run(path, state)
+    assert caught.value.reason == reason and caught.value.__cause__ is None
+    assert calls == [] and seen and {host for host, _, _ in seen} == {V2_HOST}  # the new API got nothing
+    assert {(m, p) for _, m, p in seen} <= {r[1:] for r in V2_CHECK}  # a login and the account read only
+    after = saved(state)
+    assert after.pop("http_budget")["used"] == len(seen)
+    for ledger in (before, after):  # each counted request is one commit
+        del ledger["revision"], ledger["events"]
+    assert after == before
+    errors = live_messages(caplog, logging.ERROR)
+    assert len(errors) == 1 and reason in errors[0] and "{" not in errors[0]
+    texts = [str(caught.value), repr(caught.value)] + [r.getMessage() for r in caplog.records]
+    assert not [t for t in texts if any(s in t for s in SECRETS + V2_SECRETS)]
+
+
+def test_every_proof_reason_has_its_explanation():
+    assert set(live.IOLAPI_PROOF_HELP) == PROOF_REASONS
 
 
 @pytest.mark.parametrize("missing", ["IOL_USERNAME", "IOL_PASSWORD"])
