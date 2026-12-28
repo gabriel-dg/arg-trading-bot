@@ -133,6 +133,9 @@ class OrderView:
     time_basis: str = 'source_offset'
     source_submitted_at: str | None = None
     settlement: str = 'a24horas'  # as IOL reports it, not as it was requested
+    # An open order with fills whose charges the broker has not finished posting: `fees` is
+    # "0" as a placeholder, not a confirmed zero, and the real charges come when it ends.
+    fees_provisional: bool = False
 
 
 # A sale sent at 24 h can be recorded by the broker at 48 h. The settlement
@@ -611,6 +614,8 @@ class ExecutionController:
             raise ValueError("Filled status without confirmed full quantity")
         if view.status == "rejected" and filled:
             raise ValueError("Rejected order has fills")
+        if view.fees_provisional and (view.status in TERMINAL or not filled or fees != 0):
+            raise ValueError("Provisional charges need an open order with fills")
         if old["state"] in TERMINAL:
             if (view.status, filled, gross, fees) != (old["state"], old["filled"], money(old["gross"]), money(old["fees"])):
                 raise ValueError("Terminal order changed; review required")
@@ -636,6 +641,9 @@ class ExecutionController:
         if order["side"] == "BUY":
             if view.status not in TERMINAL:
                 new_hold = (order["quantity"] - filled) * money(order["limit"]) * (1 + money(state["fee_reserve"]))
+                if view.fees_provisional:
+                    # The filled part keeps its fee reserve until its charges are booked.
+                    new_hold += filled * money(order["limit"]) * money(state["fee_reserve"])
             cash = money(state["cash"]) + money(order["hold"]) - new_hold - delta_gross - delta_fees
             if cash < 0:
                 raise ExecutionBlocked("Confirmed cost exceeds assigned funds; review required")
@@ -679,14 +687,42 @@ class ExecutionController:
                      broker_settlement=view.settlement)
         self._commit(state)
 
+    def _observe_for_cancel(self, local_id: str) -> bool:
+        """Reads and books an order around its DELETE; False when the read failed.
+
+        Only a failed or refused read is contained. ExecutionBlocked (account proof or
+        mismatch, HTTP budget, review required) and any persistence or lease failure
+        propagate: the budget commits this ledger inside the read itself.
+        """
+        try:
+            self.observe(local_id, self.broker.order(self._state["orders"][local_id]["broker_id"]))
+        except ExecutionBlocked:
+            raise
+        except Exception as exc:
+            if self._poisoned:
+                raise
+            self._check()
+            # The type only: a broker error can quote its response.
+            LOG.error('Order read failed while cancelling: %s: %s',
+                      self._state["orders"][local_id]["symbol"], type(exc).__name__)
+            return False
+        return True
+
     def cancel(self, local_id: str):
+        """One DELETE at most, between two reads.
+
+        If the read before it fails nothing is sent and `unresolved_order` is raised: the
+        order stays as it was. If the read after it fails the order stays
+        `cancel_pending`, with its reservation, for the next reconciliation.
+        """
         self._check()
         order = self._state["orders"][local_id]
         if order["state"] in TERMINAL:
             return
         if not order["broker_id"]:
             raise ExecutionBlocked("Cannot cancel an unidentified order")
-        self.observe(local_id, self.broker.order(order["broker_id"]))
+        if not self._observe_for_cancel(local_id):
+            raise ExecutionBlocked("unresolved_order")
         order = self._state["orders"][local_id]
         if order["state"] in TERMINAL or order["state"] == "cancel_pending":
             return
@@ -696,5 +732,7 @@ class ExecutionController:
         try:
             self.broker.cancel(order["broker_id"])
         except Exception:
+            if self._poisoned:
+                raise
             return  # reservation persists; no repeated DELETE without resolution
-        self.observe(local_id, self.broker.order(order["broker_id"]))
+        self._observe_for_cancel(local_id)

@@ -593,8 +593,14 @@ reaches the log. Fallback logins are still reported on `argbot.brokers.iol.auth_
 - Available cash is read as `available.t0 + t1`, in place of v2's `disponibleOperar`. The
   code labels this a hypothesis.
 - Charges appear only in the account activities, and they may post after the execution.
-  Until they do, the order is set aside and the bot runs exits only; a later read closes it.
-  A partly filled order still in the book is handled the same way.
+  Until an order that ended has all of them, it is set aside and the bot runs exits only; a
+  later read closes it. Its symbol has no stop check while it is set aside.
+- A partly filled order still in the book (`pending` with executed shares) is booked as it
+  fills, with provisional zero charges even if some are already posted. A buy keeps its fee
+  reserve for the filled part. The real charges are booked when the order completes or is
+  cancelled. How IOL reports such an order has not been measured: any other status is refused.
+- A refused order logs its raw status, executed and requested quantities, and the number and
+  statuses of its activity rows. It never logs amounts, prices, or account or order numbers.
 - `order_date` is the order's last change, not its submission, so the check that an
   execution follows its order is skipped. Times without an offset are Argentine times.
 - Quotes have no nominal volume. Daily bars carry `volume`, and a bar's day is its
@@ -604,12 +610,13 @@ reaches the log. Fallback logins are still reported on `argbot.brokers.iol.auth_
 (`SyntheticNewAPI`) is an offline fake of the new API for `httpx.MockTransport`. It answers
 the login, asset data, quotes, order book, daily bars, balances, positions, operations,
 activities, order placement and cancellation, with invented symbols, prices and order
-numbers. It imitates late charges, lookups by order number, a 409 on a repeated
-idempotency key and instruments with a minimum quantity above 1. It does not imitate
-partial fills or rate limits, and it is not wired to any command.
+numbers. It imitates late charges, partial fills without posted charges, lookups by order
+number, a 409 on a repeated idempotency key and instruments with a minimum quantity above 1.
+It does not imitate rate limits, and it is not wired to any command.
 `tests/test_iolapi_session.py` uses it for an end-to-end session over the live wiring: the
-account proof, a buy, a fill whose charges post late, and a stop sale. It also checks that,
-for a state with no recent orders, the proof fails without sending any lookup.
+account proof, a buy, a fill whose charges post late, and a stop sale. It also covers partly
+filled orders that complete or are cancelled, and checks that, for a state with no recent
+orders, the proof fails without sending any lookup.
 `tests/test_iolapi_switch.py` runs a state on v2's offline simulator, switches it on the
 next trading day and continues on `SyntheticNewAPI`. It also covers each refused switch and
 the configuration hash. The other `tests/test_iolapi*.py` files cover the client, token refresh, readers, market data,

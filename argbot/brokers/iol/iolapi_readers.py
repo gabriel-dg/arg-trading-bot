@@ -26,21 +26,33 @@ experimental iolapi adapter.
 Open points (unknown shapes fail closed):
 - which balance equals v2's hrs24.disponibleOperar during a session (`t1_cash` is a
   HYPOTHESIS);
-- the status of a partly executed order still in the book is unmeasured: such an
-  order is refused, and the controller sets it aside (exits only) until a later
-  read closes it. Executions without posted charges are refused the same way.
+- how IOL reports a partly executed order still in the book is unmeasured. It is
+  expected as `pending` with executed.qty > 0 and read as open, with its executions
+  and PROVISIONAL zero charges (`fees_provisional`), even if some charges are already
+  posted: the final charges are booked once, when the order ends. Any other status is
+  refused.
+
+An order that ended (`completed`, `cancelled`) with executions still needs every charge
+posted. Until then it is refused, and the controller sets it aside (exits only) until
+a later read closes it. Each refused order logs a diagnosis without amounts, prices,
+account or order numbers (`refusal_diagnosis`).
 """
 from __future__ import annotations
 
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+import logging
+import re
 from typing import Callable
 from zoneinfo import ZoneInfo
 
 from argbot.brokers.iol.readers import operation_id
 from argbot.execution import (TERMINAL, AccountView, ExecutionBlocked, OrderView, instant, integer, money,
                               parse_timestamp)
+
+# Not argbot.brokers.iol.iolapi, which live silences: this one must stay visible.
+LOG = logging.getLogger("argbot.brokers.iol.iolapi_readers")
 
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 SIDES = {"Compra": "BUY", "Venta": "SELL"}
@@ -270,10 +282,6 @@ def normalize_order(row: dict, activities: list, account_id: str) -> OrderView:
         raise ValueError("Executed gross disagrees with executed quantity")
     raw = row["status"]
     if raw == "pending":
-        if filled:
-            # Unmeasured: how IOL reports a partly executed order still in the book.
-            # Refused, so the controller sets it aside until a later read closes it.
-            raise ValueError("Partly executed order still in the book")
         status = "open"
     elif raw == "cancelled":
         status = "cancelled"
@@ -291,11 +299,40 @@ def normalize_order(row: dict, activities: list, account_id: str) -> OrderView:
         operation_time(row["execution_date"])
     elif row["execution_date"] not in ("", None):
         raise ValueError("Execution time without executions")
-    fees = charges(activities, broker_id, side, filled, gross)
+    # Charges of an open order may be missing or cover only some of its executions. They
+    # are not read until it ends: a charge that moved on an open order is a correction.
+    provisional = status == "open" and filled > 0
+    fees = Decimal(0) if provisional else charges(activities, broker_id, side, filled, gross)
     submitted = operation_time(row["order_date"])
     return OrderView(broker_id, row["symbol"], side, requested, str(limit), submitted.isoformat(),
                      status, filled, str(gross), str(fees), account_id,
-                     "explicit_ART_convention", row["order_date"], TERMS[row["term"]])
+                     "explicit_ART_convention", row["order_date"], TERMS[row["term"]],
+                     fees_provisional=provisional)
+
+
+def _status_word(value) -> str:
+    """A status IOL sent, only if it looks like one: other text could carry data."""
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z_]{1,32}", value) else "unrecognized"
+
+
+def _count_text(block) -> str:
+    try:
+        return str(integer(block["qty"]))
+    except (ValueError, KeyError, TypeError):
+        return "invalid"
+
+
+def refusal_diagnosis(row, activities) -> str:
+    """Why an order may have been refused: its raw status, its executed and requested
+    quantities, and how many activity rows it has and their statuses. Never an amount,
+    a price, or an account or order number. It accepts any shape and never raises."""
+    row = row if isinstance(row, dict) else {}
+    number = row.get("order_id")
+    rows = [a for a in activities if isinstance(a, dict) and number is not None
+            and str(a.get("id")) == str(number)] if isinstance(activities, list) else []
+    statuses = ",".join(sorted({_status_word(a.get("status")) for a in rows})) or "none"
+    return (f"status={_status_word(row.get('status'))} executed={_count_text(row.get('executed'))} "
+            f"requested={_count_text(row.get('order'))} activity_rows={len(rows)} activity_statuses={statuses}")
 
 
 def art_today() -> date:
@@ -376,7 +413,12 @@ class IOLApiReaders:
         executed = rows[0].get("execution_date") if isinstance(rows[0], dict) else None
         anchor = operation_time(executed).astimezone(ART).date() if executed else start
         last = max(start, min(today, anchor + timedelta(days=CHARGE_DAYS)))
-        detail = normalize_order(rows[0], client.activities(start, last, country="AR"), identity)
+        activities = client.activities(start, last, country="AR")
+        try:
+            detail = normalize_order(rows[0], activities, identity)
+        except (ValueError, KeyError, TypeError):
+            LOG.warning("Order refused: %s", refusal_diagnosis(rows[0], activities))
+            raise
         if detail.broker_id != broker_id:
             raise ValueError("Broker returned another order")
         return detail

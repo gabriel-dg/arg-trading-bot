@@ -15,7 +15,7 @@ from argbot.brokers.iol.iolapi import IOLApiClient, IOLApiExecutionBroker
 from argbot.brokers.iol.iolapi_readers import (ART, CASH_BASIS, CHARGE_DAYS, NOT_POSTED, PROOF_DAYS,
                                                PROOF_ORDERS, AccountNotProven, IOLApiReaders,
                                                normalize_account, normalize_order, proof_orders,
-                                               prove_account, signed, t1_cash)
+                                               prove_account, refusal_diagnosis, signed, t1_cash)
 from argbot.execution import AccountView, ExecutionBlocked, ExecutionController
 
 BASE = "https://iolapi.invalid"
@@ -215,18 +215,51 @@ def test_open_and_rejected_orders():
     assert normalize_order(dict(open_row, status="rejected"), [], ACCOUNT).status == "rejected"
 
 
-@pytest.mark.parametrize("acts", [[], [activity(qty=4, gross="400")]])
-def test_a_partly_executed_order_still_in_the_book_fails_closed(acts):
-    """Unmeasured: how IOL reports it. Refused even with its charges posted."""
-    row = operation(status="pending", executed={"qty": 4, "price": 100, "amount": 400})
-    with pytest.raises(ValueError, match="Partly executed"):
-        normalize_order(row, acts, ACCOUNT)
+SIDE_KINDS = [("Compra", "Buy", "BUY"), ("Venta", "Sell", "SELL")]
 
 
-@pytest.mark.parametrize("acts", [[], [activity(status="pending")], [activity(qty=6, gross="600")]])
-def test_executions_without_posted_charges_are_not_final(acts):
+def unposted(case, kind, filled):
+    """Activity rows that do not cover `filled` shares yet."""
+    gross = str(filled * 100)
+    return {"no_rows": [], "row_not_completed": [activity(kind=kind, qty=filled, gross=gross, status="pending")],
+            "fewer_shares": [activity(kind=kind, qty=filled - 1, gross=str((filled - 1) * 100))]}[case]
+
+
+UNPOSTED = ["no_rows", "row_not_completed", "fewer_shares"]
+
+
+@pytest.mark.parametrize("case", UNPOSTED + ["all_posted"])
+@pytest.mark.parametrize("type_,kind,side", SIDE_KINDS)
+@pytest.mark.parametrize("filled", [4, 10])  # 10: all executed, still listed as pending
+def test_a_partly_executed_order_still_in_the_book_is_open_with_provisional_charges(case, type_, kind, side, filled):
+    """Zero even with charges already posted: a charge that moves on an open order is a correction."""
+    row = operation(status="pending", type=type_, executed={"qty": filled, "price": 100, "amount": filled * 100})
+    acts = [activity(kind=kind, qty=filled, gross=str(filled * 100))] if case == "all_posted" \
+        else unposted(case, kind, filled)
+    view = normalize_order(row, acts, ACCOUNT)
+    assert (view.side, view.status, view.filled_quantity, Decimal(view.gross)) == (side, "open", filled, filled * 100)
+    assert (view.fees, view.fees_provisional) == ("0", True)
+
+
+def test_only_an_open_order_with_executions_has_provisional_charges():
+    assert not normalize_order(operation(), [activity()], ACCOUNT).fees_provisional
+    assert not normalize_order(operation(status="pending", **NOTHING_EXECUTED), [], ACCOUNT).fees_provisional
+    with pytest.raises(ValueError, match="Charges without executions"):
+        normalize_order(operation(status="pending", **NOTHING_EXECUTED), [activity()], ACCOUNT)
+    with pytest.raises(ValueError, match="Missing operation time"):  # an unknown shape still fails closed
+        normalize_order(operation(status="pending", execution_date=""), [], ACCOUNT)
+
+
+@pytest.mark.parametrize("case", UNPOSTED)
+@pytest.mark.parametrize("type_,kind,side", SIDE_KINDS)
+@pytest.mark.parametrize("status,filled", [("completed", 10), ("completed", 4), ("cancelled", 4)])
+def test_an_order_that_ended_needs_every_charge_posted(case, type_, kind, side, status, filled):
+    row = operation(status=status, type=type_, executed={"qty": filled, "price": 100, "amount": filled * 100})
     with pytest.raises(ValueError, match=NOT_POSTED):
-        normalize_order(operation(), acts, ACCOUNT)
+        normalize_order(row, unposted(case, kind, filled), ACCOUNT)
+    view = normalize_order(row, [activity(kind=kind, qty=filled, gross=str(filled * 100))], ACCOUNT)
+    assert Decimal(view.fees) == 5 and not view.fees_provisional
+    assert view.status == ("filled" if filled == 10 else "cancelled")
 
 
 @pytest.mark.parametrize("change", [
@@ -541,6 +574,48 @@ def test_readers_look_up_by_number_within_a_window():
 def test_readers_refuse_missing_or_ambiguous_orders(rows):
     with pytest.raises(ValueError):
         proven_readers().order(FakeReadClient(rows, [activity()]), "770111")
+
+
+READER_LOG = "argbot.brokers.iol.iolapi_readers"
+
+
+def test_a_refused_order_logs_a_diagnosis_without_amounts_or_numbers(caplog):
+    caplog.set_level(logging.DEBUG)
+    row = operation(order={"qty": 8, "price": 123.45, "amount": 0},
+                    executed={"qty": 3, "price": 123.45, "amount": 370.35})
+    acts = [activity(qty=2, gross="246.9"), activity(qty=1, gross="123.45", status="pending"),
+            activity(order_id="770112", status="cancelled")]  # another order's row is not counted
+    with pytest.raises(ValueError, match=NOT_POSTED):
+        proven_readers().order(FakeReadClient([row], acts), "770111")
+    (record,) = [r for r in caplog.records if r.name == READER_LOG]
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == ("Order refused: status=completed executed=3 requested=8 "
+                                   "activity_rows=2 activity_statuses=completed,pending")
+    for private in ("770111", "770112", "900001", "123.45", "370.35", "246.9", "AAA"):
+        assert private not in record.getMessage()
+
+
+def test_an_unknown_status_is_named_and_an_accepted_order_logs_nothing(caplog):
+    partial = operation(status="partially_filled", executed={"qty": 4, "price": 100, "amount": 400})
+    with pytest.raises(ValueError, match="Unsupported order state"):
+        proven_readers().order(FakeReadClient([partial]), "770111")
+    assert "status=partially_filled executed=4 requested=10 activity_rows=0 activity_statuses=none" in caplog.text
+    caplog.clear()
+    assert proven_readers().order(FakeReadClient([dict(partial, status="pending")]), "770111").fees_provisional
+    assert not [r for r in caplog.records if r.name == READER_LOG]
+
+
+@pytest.mark.parametrize("row", [
+    None, [], {}, {"order_id": "770111", "status": "order 770111 of 900001 for 1005.00"},
+    {"order_id": "770111", "status": {"x": "770111"}, "order": 7, "executed": {"qty": "100.5 ARS"}},
+    {"order_id": "770111", "status": "x" * 500, "order": {"qty": None}, "executed": {"qty": True}},
+])
+@pytest.mark.parametrize("acts", [None, "770111", [None, {"id": "770111", "status": "770111"}, {"id": "770111"}]])
+def test_the_diagnosis_accepts_any_shape_and_never_quotes_it(row, acts):
+    text = refusal_diagnosis(row, acts)
+    assert text.startswith("status=unrecognized executed=invalid requested=invalid activity_rows=")
+    for private in ("770111", "900001", "1005", "100.5", "xx"):
+        assert private not in text
 
 
 def test_controller_closes_an_order_only_once_charges_are_posted(tmp_path):

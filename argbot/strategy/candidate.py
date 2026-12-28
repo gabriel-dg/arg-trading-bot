@@ -755,22 +755,29 @@ class Candidate:
         and the round stays blocked and visible. An order IOL may not have received
         (`submitting`, `unknown`) still blocks the whole round.
 
+        A cancellation can also stop before its DELETE because the order could not be read.
+        So after a clean reconciliation the cancellations are tried once more, and a second
+        failure is reconciled like the first.
+
         Returns None when the round may go on; otherwise the exits-only quotes, and the
         caller records the round as blocked.
         """
-        try:
-            self._timeouts()
-            return None
-        except ExecutionBlocked as exc:
-            if str(exc) != 'unresolved_order' or any(
-                    o['state'] in ('submitting', 'unknown') for o in self._active().values()):
-                raise
-        if self.execution.reconcile():
-            self._timeouts()  # the broker confirmed it in the meantime: the round goes on
-            return None
-        if not self.execution.exits_only:
-            raise ExecutionBlocked(self.execution.failure)
-        return self._manage_exits_only()
+        for _ in range(2):
+            try:
+                self._timeouts()
+                return None
+            except ExecutionBlocked as exc:
+                if str(exc) != 'unresolved_order' or any(
+                        o['state'] in ('submitting', 'unknown') for o in self._active().values()):
+                    raise
+            if not self.execution.reconcile():
+                if not self.execution.exits_only:
+                    raise ExecutionBlocked(self.execution.failure)
+                return self._manage_exits_only()
+        # Both attempts ended unconfirmed, yet the ledger and the account agree now: the
+        # stops must run. An order still due is cancelled in the next round.
+        self._incident('unresolved_order')
+        return None
 
     def _manage_exits_only(self):
         """An order with problems must not stop the other holdings' stops.
@@ -869,7 +876,14 @@ class Candidate:
             if meta['stop_toques'] >= self.config['strategy']['stop_confirm_polls']:
                 active = self._active().get(symbol)
                 if active and active['side'] == 'BUY':
-                    self.execution.cancel(active['local_id'])
+                    try:
+                        self.execution.cancel(active['local_id'])
+                    except ExecutionBlocked as exc:
+                        if str(exc) != 'unresolved_order':
+                            raise
+                        # Unreadable, so nothing was sent. The other holdings still get
+                        # their stop checks; this stop stays confirmed for the next round.
+                        self._incident('unresolved_order', symbol)
                     # A late partial fill changes qty: next cycle reconciles first.
                     continue
                 if not active:
