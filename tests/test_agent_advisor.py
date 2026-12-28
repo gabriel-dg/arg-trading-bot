@@ -48,6 +48,12 @@ QUOTES = {"SYNA": dict(ultimoPrecio=1234.5, cierreAnterior=1250.0, variacion=-1.
                        minimo=1230.0, montoOperado=1.5e8, cantidadOperaciones=420, bid="1234", ask="1235",
                        descripcionTitulo="Fictional Holding"),
           "SYNB": dict(ultimoPrecio=321.0, cantidadOperaciones=19)}
+# Literal on purpose: the exact keys a candidate may carry, and the raw quote fields v2 sent.
+SENT_KEYS = {"symbol", "source_at", "mechanical_signal", "drawdown_fraction", "day_range_fraction",
+             "price_to_vwap", "spread_fraction"}
+RAW_QUOTE_FIELDS = ("last_price", "previous_close", "day_change_pct", "open", "day_high", "day_low",
+                    "traded_amount", "trades")
+OLD_SCOPE = "named_public_market_data_v2"
 PRIVATE_KEYS = ("cash", "quantity", "account", "pnl", "descripcionTitulo", "bid", "ask", "hold", "equity", "position")
 
 
@@ -134,7 +140,8 @@ def test_off_by_default_and_the_reviewed_policy_cannot_be_loosened(tmp_path):
     for change in [dict(orders_enabled=True), dict(mode="live"), dict(model="other"), dict(max_calls_per_session=4),
                    dict(tools=["WebSearch", "WebFetch", "Bash"]), dict(allowed_domains=["*"]),
                    dict(aggregator_domains=["not-allowed.example"]), dict(enabled="yes"),
-                   dict(real_data_requires_session_authorization=False), dict(egress_scope="anything")]:
+                   dict(real_data_requires_session_authorization=False), dict(egress_scope="anything"),
+                   dict(egress_scope=OLD_SCOPE)]:
         path = tmp_path / "policy.json"
         path.write_text(json.dumps({**base, "enabled": True, **change}), encoding="utf-8")
         with pytest.raises(ValueError, match="Unreviewed"):
@@ -159,7 +166,7 @@ def test_authorization_binds_date_model_policy_and_data_scope(tmp_path):
     path.write_text(json.dumps(a))
     assert advisor.authorization(path, NOW.date(), p, EXAMPLE_POLICY) == a
     for field, value in [("session", "2026-09-30"), ("scope", "anonymous_four_features_timestamps_v1"),
-                         ("model", "other"), ("max_calls_per_session", 4), ("policy_sha256", "changed"),
+                         ("scope", OLD_SCOPE), ("model", "other"), ("max_calls_per_session", 4), ("policy_sha256", "changed"),
                          ("real_data_approved", False), ("operator_reference", "")]:
         path.write_text(json.dumps(dict(a, **{field: value})))
         with pytest.raises(ValueError):
@@ -257,24 +264,57 @@ def test_no_order_path_exists_in_the_advisor_modules():
 # ---------------------------------------------------------------- named contract
 
 def named(now):
-    return prepare_named_request(advisor.named_rows(batch(now), QUOTES), now=now, authorization=consent())
+    return prepare_named_request(advisor.named_rows(batch(now)), now=now, authorization=consent())
 
 
-def test_named_request_carries_public_data_only():
+def test_named_request_carries_symbols_signal_and_derived_ratios_only():
     request = named(NOW)
-    syna = next(c for c in request["candidates"] if c["symbol"] == "SYNA")
-    assert syna["mechanical_signal"] == "candidate" and syna["last_price"] == 1234.5 and syna["trades"] == 420
-    assert "descripcionTitulo" not in syna and "bid" not in syna
-    synb = next(c for c in request["candidates"] if c["symbol"] == "SYNB")
-    assert synb["mechanical_signal"] == "not_selected" and "previous_close" not in synb
-    assert set(request) == {"schema", "mode", "request_id", "requested_at", "candidates"}
+    assert all(set(c) == SENT_KEYS for c in request["candidates"])
+    assert {c["symbol"]: c["mechanical_signal"] for c in request["candidates"]} == {
+        "SYNA": "candidate", "SYNB": "not_selected"}
+    assert set(request) == {"schema", "mode", "request_id", "requested_at", "candidates"} and request["schema"] == 3
+
+
+@pytest.mark.parametrize("field", RAW_QUOTE_FIELDS)
+def test_a_raw_quote_field_is_refused_and_never_reaches_the_provider(tmp_path, field):
+    rows = advisor.named_rows(batch(NOW))
+    rows[0][field] = 1.0
+    with pytest.raises(ValueError, match="Unexpected advisor input fields"):
+        prepare_named_request(rows, now=NOW, authorization=consent())
+    request = named(NOW)
+    request["candidates"][0][field] = 1.0
+    with pytest.raises(ValueError, match="Unexpected advisor input fields"):
+        advisor.infer(request, tmp_path / "run", reviewed(), approved=consent(),
+                      runner=lambda *a, **kw: pytest.fail("Raw quote sent"), clock=lambda: NOW)
+    assert not (tmp_path / "run").exists()
+    # A captured batch that carries it fails visibly: it is not filtered and then sent.
+    captured = batch(NOW)
+    captured["candidates"][0][field] = 1.0
+    report = advisor.process_batch(tmp_path, captured, reviewed(), consent(), now=NOW,
+                                   analyzer=lambda *a, **kw: pytest.fail("No inference expected"))
+    assert report["status"] == "failed" and report["error_code"] == "ValueError"
+
+
+@pytest.mark.parametrize("field", sorted(SENT_KEYS - {"symbol", "mechanical_signal"}))
+def test_a_missing_field_refuses_the_named_request(field):
+    rows = advisor.named_rows(batch(NOW))
+    del rows[0][field]
+    with pytest.raises(ValueError, match="Unexpected advisor input fields"):
+        prepare_named_request(rows, now=NOW, authorization=consent())
+
+
+def test_a_request_with_the_old_schema_is_refused_before_the_call(tmp_path):
+    with pytest.raises(ValueError, match="Unexpected outgoing request fields"):
+        advisor.infer(dict(named(NOW), schema=2), tmp_path / "run", reviewed(), approved=consent(),
+                      runner=lambda *a, **kw: pytest.fail("Old request sent"), clock=lambda: NOW)
+    assert not (tmp_path / "run").exists()
 
 
 def test_unapproved_scope_cannot_build_a_named_request():
     for approval in (None, dict(consent(), scope="anonymous_four_features_timestamps_v1"),
-                     dict(consent(), real_data_approved=False), dict(consent(), operator_reference="")):
+                     dict(consent(), scope=OLD_SCOPE), dict(consent(), real_data_approved=False), dict(consent(), operator_reference="")):
         with pytest.raises(ValueError):
-            prepare_named_request(advisor.named_rows(batch(NOW), QUOTES), now=NOW, authorization=approval)
+            prepare_named_request(advisor.named_rows(batch(NOW)), now=NOW, authorization=approval)
 
 
 def score_response(**score):
@@ -368,7 +408,7 @@ def fake_runner(*, denied=None, failure=False, seen=None, subtype=None, bad_id=F
         assert schema["properties"]["verdicts"]["minItems"] == len(request["candidates"])
         assert "SYNA" in kw["input"] and "fictional operator" not in kw["input"]
         sent = json.loads(kw["input"][kw["input"].index('{"schema"'):])
-        assert sent == request
+        assert sent == request and all(set(c) == SENT_KEYS for c in sent["candidates"])
         assert not any(key.startswith(PRIVATE_KEYS) for c in sent["candidates"] for key in c)
         assert not any(k.upper().startswith(("IOL_", "ANTHROPIC_", "OPENAI_", "AWS_", "ARGBOT_")) for k in kw["env"])
         assert not Path(kw["cwd"]).resolve().is_relative_to(Path.cwd().resolve())
@@ -483,11 +523,11 @@ def test_end_to_end_shadow_records_named_verdicts_once_without_secrets(tmp_path,
     def analyzer(request, folder, p, **kwargs):
         return advisor.infer(request, folder, p, **kwargs, runner=fake_runner(seen=seen),
                              executable="fictional-claude", clock=lambda: NOW + timedelta(seconds=40))
-    report = advisor.process_batch(tmp_path, batch(NOW), reviewed(), consent(), now=NOW, analyzer=analyzer, quotes=QUOTES)
+    report = advisor.process_batch(tmp_path, batch(NOW), reviewed(), consent(), now=NOW, analyzer=analyzer)
     assert report["status"] == "recorded" and not report["orders_authorized"]
     by_symbol = {v["symbol"]: v for v in report["verdicts"]}
     assert by_symbol["SYNA"]["mechanical_signal"] == "candidate" and by_symbol["SYNB"]["mechanical_signal"] == "not_selected"
-    advisor.process_batch(tmp_path, batch(NOW), reviewed(), consent(), now=NOW, analyzer=analyzer, quotes=QUOTES)
+    advisor.process_batch(tmp_path, batch(NOW), reviewed(), consent(), now=NOW, analyzer=analyzer)
     assert len(seen) == 1
     text = (tmp_path / "latest-report.txt").read_text(encoding="utf-8")
     assert "SYNA: OK" in text and "SOLO OBSERVACION" in text
@@ -580,6 +620,8 @@ def test_snapshot_reads_only_the_advisor_keys(recording):
     cfg = dict(json.loads(config.read_text(encoding="utf-8")))
     view = advisor.snapshot(path, cfg, NOW.date())
     assert set(view) == set(advisor.RUNTIME_KEYS) | {"_last_reconciliation"}
+    # The state holds raw quotes; the advisor's view of it does not.
+    assert advisor.read(path)["state"]["strategy"]["quotes"] == QUOTES and "quotes" not in view
     raw = json.dumps(view)
     for private in ("9876543", "876543", "7654", "654321", "SYNC", ACCOUNT):
         assert private not in raw
@@ -601,6 +643,7 @@ def test_watch_keeps_the_ledger_unchanged_calls_the_model_once_and_never_reads_t
     def model(request, folder, p, **kw):
         calls.append(request)
         assert {c["symbol"] for c in request["candidates"]} == {"SYNA", "SYNB"}
+        assert all(set(c) == SENT_KEYS for c in request["candidates"])
         response = dict(request_id=request["request_id"], market_context="", verdicts=[
             dict(symbol=c["symbol"], verdict="ok", confidence="baja", reason_code="sin_novedades", score=3, summary="",
                  sources=[]) for c in request["candidates"]])
@@ -661,8 +704,8 @@ def test_a_paper_capture_feeds_the_named_request(tmp_path):
     runtime = json.loads((tmp_path / "run/execution-state.json").read_text(encoding="utf-8"))["state"]["strategy"]
     captured = runtime["advisor_batch"]
     assert captured and captured["candidates"]
-    rows = advisor.named_rows(captured, runtime["quotes"])
+    assert runtime["quotes"]  # raw quotes are recorded locally, and none of them is sent
+    rows = advisor.named_rows(captured)
     request = prepare_named_request(rows, now=datetime.fromisoformat(captured["captured_at"]), authorization=consent())
     advisor.validate_egress(request, consent())
-    from argbot.agents.advisor import NAMED_FIELDS
-    assert all(set(c) <= NAMED_FIELDS for c in request["candidates"])
+    assert all(set(c) == SENT_KEYS for c in request["candidates"])

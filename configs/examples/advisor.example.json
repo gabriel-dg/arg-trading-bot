@@ -1,5 +1,5 @@
 {
-  "_note": "Optional shadow advisor, off by default. To opt in, copy this file to configs/local/advisor.json, set enabled to true and write a per-session authorization file (see the README). It sends symbols and public market data to the model; never account data. Only enabled, allowed_domains, aggregator_domains, context_url and symbol_url_template may change: the advisor refuses to run if any other value does. context_url and symbol_url_template are empty here (generic reading steps). Set both to https URLs whose hosts are in allowed_domains, with {symbol} once in the template and not in the host (a query string is allowed; a fragment or a port other than 443 is not), to tell the model to fetch that context page and one profile page per symbol. The entry windows come from your strategy config.",
+  "_note": "Optional shadow advisor, off by default. To opt in, copy this file to configs/local/advisor.json, set enabled to true and write a per-session authorization file (see the README). It sends symbols, the source time, the mechanical signal and four derived ratios to the model; never raw broker quote values or account data. Only enabled, allowed_domains, aggregator_domains, context_url and symbol_url_template may change: the advisor refuses to run if any other value does. context_url and symbol_url_template are empty here (generic reading steps). Set both to https URLs whose hosts are in allowed_domains, with {symbol} once in the template and not in the host (a query string is allowed; a fragment or a port other than 443 is not), to tell the model to fetch that context page and one profile page per symbol. The entry windows come from your strategy config.",
   "schema": 2,
   "enabled": false,
   "mode": "shadow_only",
@@ -10,7 +10,7 @@
   "analysis_timeout_seconds": 300,
   "max_queue_age_seconds": 120,
   "session_end_ART": "18:05",
-  "egress_scope": "named_public_market_data_v2",
+  "egress_scope": "named_derived_ratios_v3",
   "real_data_requires_session_authorization": true,
   "tools": [
     "WebSearch",
