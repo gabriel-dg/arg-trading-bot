@@ -20,7 +20,7 @@ from argbot.brokers.iol.budget import PASSWORD_GRANT_LIMIT
 from argbot.execution import QUOTE_EXPIRED, ExecutionBlocked, TERMINAL, instant, money
 from argbot.market import quote
 from argbot.strategy.vwap import update_vwap, value as vwap_value
-from argbot.sessions import REVIEWED_YEARS, is_trading_day, trading_day_before, trading_days_between
+from argbot.sessions import is_reviewed, is_trading_day, trading_day_before, trading_days_between
 from argbot.clock import ExchangeClock
 from argbot.telemetry import append_cycle
 from argbot.quote_evidence import QuoteEvidenceJournal, rejection_record
@@ -408,7 +408,7 @@ class Candidate:
             if prior.get('continuation_checked_at') and admission_checked < instant(prior['continuation_checked_at']):
                 raise ValueError('Clock continuation moved backward')
         expected_previous = trading_day_before(day)
-        if day.year not in REVIEWED_YEARS or not is_trading_day(day) or previous_session != expected_previous:
+        if not is_reviewed(day) or not is_trading_day(day) or previous_session != expected_previous:
             raise ValueError('Session calendar mismatch; review required')
         if (checked.date() != day or clock_evidence['session'] != day.isoformat()
                 or abs(Decimal(str(clock_evidence['offset_seconds']))) > 10

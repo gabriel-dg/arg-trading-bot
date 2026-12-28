@@ -36,7 +36,7 @@ from argbot.agents.claude_cli import claude_executable, claude_result, command, 
 from argbot.execution import ExecutionController, instant
 from argbot.files import access_failure, atomic_json, atomic_text, read_json
 from argbot.lock import AccountLease, account_key
-from argbot.sessions import is_trading_day
+from argbot.sessions import is_trading_day, require_reviewed
 from argbot.strategy.candidate import ART, session_end
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -423,6 +423,7 @@ def watch(state_dir, config_path, policy_path, authorization_path, *, out=None, 
     cfg, state = observer.bind(state_dir, config_path)
     now = clock()
     day = now.astimezone(ART).date()
+    require_reviewed(day)
     if not is_trading_day(day):
         print(f"{day.isoformat()} is not a trading day: nothing to observe.")
         return {}

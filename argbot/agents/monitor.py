@@ -27,7 +27,7 @@ from argbot.execution import ExecutionController, instant
 from argbot.files import read_json
 from argbot.lock import AccountLease, account_key
 from argbot.paper_session import load_config
-from argbot.sessions import is_trading_day
+from argbot.sessions import is_trading_day, require_reviewed
 from argbot.strategy.candidate import DEFAULT_MANAGED_QUOTE_AGE_SECONDS, session_end
 
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -453,6 +453,7 @@ def watch(state_dir, config_path, policy_path=DEFAULT_POLICY, *, out=None):
     p = policy(policy_path)
     cfg, state = bind(state_dir, config_path)
     day = datetime.now(ART).date()
+    require_reviewed(day)
     if not is_trading_day(day):
         print(f"{day.isoformat()} is not a trading day: nothing to monitor.")
         return

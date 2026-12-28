@@ -209,11 +209,17 @@ Estas viven dentro del objeto `strategy`.
   `count_trades_from_shares` apagada, las cotizaciones no traen cantidad de operaciones, así
   que un `entry_liquidity` configurado no admite ninguna entrada.
 - **Tickers**: símbolos de BYMA, como acciones locales y CEDEARs (`cedears`).
-- **Feriados**: el calendario de `argbot/exchange.py` y `argbot/sessions.py` cubre **solo
-  2026** (feriados y cierres anunciados durante el año). Hay que actualizarlo a mano todos
-  los años con el calendario oficial de BYMA, incluidos los días no laborables con fines
-  turísticos. El modo live se niega a arrancar en un día fuera de un año revisado, así que
-  desde el 1 de enero de 2027 no arranca hasta que se carguen los feriados de 2027.
+- **Feriados**: el calendario de `argbot/exchange.py` y `argbot/sessions.py` está
+  **revisado hasta el 18 de noviembre de 2027** (feriados y cierres anunciados durante el
+  año). Hay que actualizarlo a mano todos los años con el calendario oficial de BYMA:
+  agregar los cierres y después mover `REVIEWED_THROUGH` en `argbot/sessions.py`. Solo se
+  agregan días sin negociación. No hay que agregar los días no laborables con fines
+  turísticos salvo que BYMA los publique como cerrados: el 7 de diciembre de 2026 BYMA
+  operó, sin liquidación, y un cierre falso además rompe la historia de precios de la rueda
+  siguiente. Después del 18 de noviembre de 2027 el modo live, el monitor y el asesor se
+  niegan a arrancar, igual que una corrida paper que supere esa fecha. Hay que extender el
+  calendario antes: si el bot tiene posiciones, sus stops no se vigilan mientras el modo
+  live no pueda arrancar.
 - **Higiene de datos**: se rechazan las cotizaciones más viejas que `max_quote_age_seconds` o "del futuro";
   la historia diaria necesita 35 ruedas válidas.
 - **Eventos corporativos**: el modo live lee la historia diaria sin ajustar de IOL. Un split

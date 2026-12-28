@@ -8,7 +8,7 @@ from pathlib import Path
 
 from argbot.brokers.paper import PAPER_ACCOUNT, PaperBroker, PaperMarket, SyntheticExchange
 from argbot.execution import ExecutionController
-from argbot.sessions import is_trading_day, trading_day_before
+from argbot.sessions import is_trading_day, require_reviewed, trading_day_before
 from argbot.strategy.candidate import Candidate, session_end
 
 DEFAULT_SESSION = date(2026, 10, 14)
@@ -25,10 +25,15 @@ def run_paper_session(config_path, output, *, session: date = DEFAULT_SESSION, d
     output = Path(output)
     if output.exists() and any(output.iterdir()):
         raise FileExistsError(f"{output} is not empty; choose a new output folder")
+    require_reviewed(session)
     if not is_trading_day(session):
         raise ValueError("The paper session must be a trading day in the reviewed calendar")
     if not 1 <= days <= 20:
         raise ValueError("days must be between 1 and 20")
+    last = session
+    for _ in range(days - 1):
+        last = next_trading_day(last)
+    require_reviewed(last)  # the whole run, before anything is written
     cfg = load_config(config_path)
     cfg.update(status="synthetic", account_id=PAPER_ACCOUNT)
     if cfg.get("assigned_capital") is None:
