@@ -623,9 +623,17 @@ cuerpo llega al log. Los logins de respaldo se siguen informando en
 - El efectivo disponible se lee como `available.t0 + t1`, en lugar del `disponibleOperar`
   de v2. El código lo marca como hipótesis.
 - Los costos aparecen solo en las actividades de la cuenta, y pueden registrarse después de
-  la ejecución. Hasta que aparecen, la orden queda apartada y el bot opera solo salidas; una
-  lectura posterior la cierra. Una orden ejecutada en parte que sigue en el libro se trata
-  igual.
+  la ejecución. Hasta que una orden terminada los tiene todos, queda apartada y el bot opera
+  solo salidas; una lectura posterior la cierra. Mientras está apartada, su símbolo no tiene
+  control de stop.
+- Una orden ejecutada en parte que sigue en el libro (`pending` con nominales ejecutados) se
+  registra a medida que se ejecuta, con costos provisorios en cero aunque algunos ya
+  aparezcan. Una compra conserva la reserva para costos de la parte ejecutada. Los costos
+  reales se registran cuando la orden se completa o se cancela. No se midió cómo informa IOL
+  una orden así: cualquier otro estado se rechaza.
+- Una orden rechazada por el lector deja en el log su estado original, las cantidades
+  ejecutada y pedida, y la cantidad y los estados de sus filas de actividad. Nunca registra
+  montos, precios ni números de cuenta o de orden.
 - `order_date` es el último cambio de la orden, no su envío, así que se omite el control de
   que una ejecución sea posterior a su orden. Las horas sin zona horaria son horas de
   Argentina.
@@ -637,12 +645,13 @@ cuerpo llega al log. Los logins de respaldo se siguen informando en
 Responde el login, los datos de instrumentos, cotizaciones, libro de puntas, barras
 diarias, saldos, posiciones, operaciones, actividades, el envío y la cancelación de
 órdenes, con símbolos, precios y números de orden inventados. Imita los costos que llegan
-tarde, la búsqueda por número de orden, un 409 ante un `X-Idempotency-Key` repetido e
-instrumentos con cantidad mínima mayor que 1. No imita ejecuciones parciales ni límites de
-frecuencia, y no está conectado a ningún comando. `tests/test_iolapi_session.py` lo usa
-para una rueda de punta a punta sobre el cableado live: la prueba de la cuenta, una compra,
-una ejecución cuyos costos llegan tarde y una venta por stop. También controla que, con un
-estado sin órdenes recientes, la prueba falle sin enviar ninguna búsqueda.
+tarde, las ejecuciones parciales sin costos registrados, la búsqueda por número de orden, un
+409 ante un `X-Idempotency-Key` repetido e instrumentos con cantidad mínima mayor que 1. No
+imita límites de frecuencia, y no está conectado a ningún comando.
+`tests/test_iolapi_session.py` lo usa para una rueda de punta a punta sobre el cableado live:
+la prueba de la cuenta, una compra, una ejecución cuyos costos llegan tarde y una venta por
+stop. También cubre órdenes ejecutadas en parte que se completan o se cancelan, y controla
+que, con un estado sin órdenes recientes, la prueba falle sin enviar ninguna búsqueda.
 `tests/test_iolapi_switch.py` opera un estado con el simulador offline de v2, lo pasa a
 `iolapi` el día hábil siguiente y sigue con `SyntheticNewAPI`. También cubre cada cambio
 rechazado y el hash de configuración. Los otros archivos `tests/test_iolapi*.py` cubren el cliente, la renovación del token, los lectores, los datos

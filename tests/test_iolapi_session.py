@@ -3,7 +3,8 @@
 The pieces `argbot live` assembles for iolapi (connect, market, the account proof, the
 request budget and the send guard) and the real Candidate run against SyntheticNewAPI
 over httpx.MockTransport, on the simulator's clock: login, account proof, quotes, one
-buy whose charges post late, a stop sale and the reconciliations between them. The
+buy whose charges post late, a stop sale and the reconciliations between them. Partly
+filled orders without posted charges are completed and cancelled the same way. The
 book is seeded with one finished order the simulator knows by its number, so the proof
 can pass (a fresh book cannot be proven: the documented limit of the adapter).
 
@@ -264,3 +265,154 @@ def test_an_offline_iolapi_session_proves_the_account_buys_and_stops_out(tmp_pat
     texts = [r.getMessage() for r in caplog.records]
     assert any("charges_not_posted" in t for t in texts)  # the capture works: the set-aside was logged
     assert not [t for t in texts if "transaction_id" in t or any(n in t for n in numbers)]
+
+
+# -- partly filled orders ----------------------------------------------------------------
+
+def test_the_simulator_fills_in_parts_with_the_cash_of_one_fill():
+    def run(parts):
+        api = simulator()
+        api.orders["1"] = api._order("1", "AAA", "BUY", 7, Decimal("89.9"), api.now)
+        for quantity in parts:
+            api.fill("1", quantity)
+            assert api.orders["1"]["status"] == "pending" and api.activities == []
+            left = 7 - api.orders["1"]["filled"]
+            available = Decimal(str(api._balances()["ars"]["available"]["t0"]))
+            assert available == api.cash - left * Decimal("89.9") * Decimal("1.01")
+            with pytest.raises(ValueError, match="Nothing to post"):
+                api.post_charges("1")
+        for wrong in (0, 8, 1.0, True):
+            with pytest.raises(ValueError, match="Invalid fill quantity"):
+                api.fill("1", wrong)
+        api.fill("1")
+        assert api.orders["1"]["status"] == "completed" and api.positions == {"AAA": 7}
+        return api.cash, api.activities
+    assert run((1, 3))[0] == run(())[0]
+    (activity,) = run((1, 3))[1]
+    assert activity["qty"] == 7
+
+
+def interim_rows(api, number, case):
+    """What the activities list may show of an order that has not posted all its charges."""
+    if case == "no_rows":
+        return []
+    order = api.orders[number]
+    row = {"id": number, "ticket_id": "1", "activity_type": "Buy" if order["side"] == "BUY" else "Sell",
+           "trade_date": api.now.replace(tzinfo=None).isoformat(), "qty": order["filled"], "currency": "ARS",
+           "net_amount": 0, "fees": {"commission": 1, "vat": 0, "other": 0}, "status": "completed"}
+    return [dict(row, status="pending") if case == "row_not_completed" else dict(row, qty=order["filled"] - 1)]
+
+
+def trade(folder, side, quantity, parts, ending, case="no_rows"):
+    """One order at 90 through the live wiring, filled in `parts` and then `ending`."""
+    folder.mkdir()
+    cfg = session_config(folder)
+    api = simulator()
+    state = prepare(folder, cfg, api)
+    with session(cfg, state, api) as (controller, client, budget, readers):
+        def submit(side, quantity):
+            api.now += timedelta(minutes=1)
+            local = controller.submit("AAA", side, quantity, "90", now=api.now,
+                                      quote_expires_at=(api.now + timedelta(seconds=60)).isoformat())
+            return local, controller.state["orders"][local]["broker_id"]
+        if side == "SELL":
+            _, bought = submit("BUY", 10)
+            api.fill(bought)
+            assert controller.reconcile()
+        local, number = submit(side, quantity)
+        filled = 0
+        for part in parts:
+            api.now += timedelta(minutes=1)
+            api.fill(number, part)
+            filled += part
+            api.activities += interim_rows(api, number, case)
+            for _ in range(2):  # reading it again changes nothing
+                assert controller.reconcile() and controller.ready and not controller.exits_only
+            order = controller.state["orders"][local]
+            assert (order["state"], order["filled"], Decimal(order["fees"])) == ("open", filled, 0)
+            assert order["broker_id"] == number and Decimal(order["gross"]) == filled * 90
+            held = (quantity * 90 + (quantity * 90 * Decimal(cfg["fee_reserve"])) - filled * 90) if side == "BUY" else 0
+            assert Decimal(order["hold"]) == held
+            assert controller.state["positions"]["AAA"]["quantity"] == api.positions["AAA"]
+            if side == "BUY":  # the book never counts on cash the unposted charges will take
+                assert controller.cash["buys_allowed"] and Decimal(controller.cash["shortfall"]) == 0
+        api.now += timedelta(minutes=1)
+        if ending == "cancel":
+            controller.cancel(local)
+            assert api.writes[-1][:2] == ("DELETE", number)
+            assert controller.state["orders"][local]["state"] == "cancel_pending"
+        else:
+            api.fill(number, post_charges=False)
+        if parts:  # it ended, but its charges are not all posted: set aside, never zero
+            before = controller.state
+            assert controller.reconcile() is False and controller.quarantined == {"AAA": local}
+            assert controller.state["cash"] == before["cash"] and controller.state["positions"] == before["positions"]
+            api.activities[:] = [a for a in api.activities if a["id"] != number]  # the final rows replace these
+        api.post_charges(number)
+        assert controller.reconcile() is True
+        final = controller.state
+        order, position = final["orders"][local], final["positions"].get("AAA")
+        assert Decimal(final["cash"]) == api.cash and Decimal(order["hold"]) == 0
+        assert Decimal(order["fees"]) == sum(api.orders[number]["fees"]) > 0
+        assert order["state"] == ("cancelled" if ending == "cancel" else "filled")
+        assert len([w for w in api.writes if w[0] == "DELETE"]) == (ending == "cancel")
+    assert api.unexpected == []
+    return (Decimal(final["cash"]), Decimal(final["realized"]), Decimal(order.get("realized", "0")), order["filled"],
+            Decimal(order["gross"]), Decimal(order["fees"]),
+            position and (position["quantity"], Decimal(position["cost"])))
+
+
+@pytest.mark.parametrize("case", ["no_rows", "row_not_completed", "fewer_shares"])
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+def test_partial_fills_end_with_the_cash_and_result_of_one_fill(tmp_path, monkeypatch, side, case):
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: pytest.fail("real socket"))
+    completed = trade(tmp_path / "parts", side, 10, (2, 4), "complete", case)
+    assert completed == trade(tmp_path / "whole", side, 10, (), "complete")
+    cancelled = trade(tmp_path / "cancelled", side, 10, (2, 4), "cancel", case)
+    assert cancelled == trade(tmp_path / "six", side, 6, (), "complete")
+
+
+def test_a_session_manages_a_partial_buy_cancels_it_on_timeout_and_books_late_charges(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: pytest.fail("real socket"))
+    cfg = session_config(tmp_path)
+    api = simulator()
+    state = prepare(tmp_path, cfg, api)
+    live.silence_api_loggers()
+    with session(cfg, state, api) as (controller, client, budget, readers):
+        bot = Candidate(controller, live.market(cfg, client, budget), cfg, clock=api.clock)
+        admit(bot, api)
+        live.prove_account(cfg, controller.broker)
+        bot.cycle()
+        ((_, number, _),) = api.writes
+        (local,) = [k for k, o in controller.state["orders"].items() if o["broker_id"] == number]
+
+        # A partial fill: a managed position with a stop, no refusal, and the round is clean.
+        api.now += timedelta(minutes=5)
+        api.fill(number, 4)
+        bot.cycle()
+        assert bot.runtime["incidents"] == [], diagnostics(bot, controller, api)
+        assert controller.state["positions"]["AAA"]["quantity"] == 4
+        assert controller.state["positions"]["AAA"]["swing"]["stop_nivel"] > 0
+        assert controller.state["orders"][local]["state"] == "open"
+
+        # Its timeout: one DELETE. The rest is cancelled but the charges are not posted yet.
+        api.now += timedelta(minutes=cfg["strategy"]["buy_timeout_min"])
+        for _ in range(2):
+            bot.cycle()
+            assert [w[0] for w in api.writes] == ["POST", "DELETE"], diagnostics(bot, controller, api)
+            assert controller.state["orders"][local]["state"] == "cancel_pending"
+            assert controller.exits_only and bot.runtime["incidents"][-1]["code"] == "ValueError"
+            api.now += timedelta(minutes=5)
+
+        api.post_charges(number)
+        bot.cycle()
+        order = controller.state["orders"][local]
+        assert (order["state"], order["filled"], Decimal(order["hold"])) == ("cancelled", 4, 0)
+        assert Decimal(controller.state["cash"]) == api.cash and controller.state["last_reconciliation"]["ok"]
+        assert controller.state["positions"]["AAA"]["quantity"] == api.positions["AAA"] == 4
+        assert len(bot.runtime["incidents"]) == 2  # only the two rounds without charges
+    assert api.unexpected == []
+    texts = [r.getMessage() for r in caplog.records]
+    assert any("Order refused: status=completed executed=4" in t and "activity_rows=0" in t for t in texts)
+    assert not [t for t in texts if number in t or SEED in t]

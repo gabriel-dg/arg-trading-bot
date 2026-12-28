@@ -16,11 +16,14 @@ What it imitates on purpose, because the adapter must cope with it:
   the order's last change, not its submission;
 - charges only in the activities list, and possibly later than the execution
   (`fill(number, post_charges=False)`, then `post_charges(number)`);
+- a partly executed order that stays `pending` without posted charges
+  (`fill(number, quantity=4)`), then completes with another `fill` or is cancelled with
+  its executions kept. IOL's own answer for such an order has not been measured;
 - a repeated X-Idempotency-Key answered 409, so a replayed order is visible;
 - `trading_info.minimum_quantity` per instrument (`listing(..., minimum=10)`), which the
   adapter's quote validator refuses unless it is 1.
-It does not imitate partial fills, business rejections other than selling more than is
-held, rate limits, or anything else IOL may do. Fills happen only when a caller asks.
+It does not imitate business rejections other than selling more than is held, rate
+limits, or anything else IOL may do. Fills happen only when a caller asks.
 """
 from __future__ import annotations
 
@@ -60,6 +63,12 @@ BUY_HOLD = Decimal("1.01")
 HISTORY_DAYS = 41
 FLAT_BAR = {"open": 99, "high": 100, "low": 98, "close": 99, "volume": 1000}
 LAST_BAR = {"open": 92, "high": 92, "low": 90, "close": 91, "volume": 1000}
+
+
+def _fees(gross: Decimal) -> tuple:
+    """(commission, vat, market fee) of an executed amount."""
+    commission = (gross * COMMISSION).quantize(CENT)
+    return commission, (commission * VAT).quantize(CENT), (gross * MARKET_FEE).quantize(CENT)
 
 
 def _naive(moment: datetime) -> str:
@@ -147,27 +156,36 @@ class SyntheticNewAPI:
         self.orders[number]["status"] = "cancelled"
 
     # -- what the market does -----------------------------------------------------
-    def fill(self, number: str, *, post_charges: bool = True) -> None:
-        """Executes a pending order in full at its limit, now."""
+    def fill(self, number: str, quantity: int | None = None, *, post_charges: bool = True) -> None:
+        """Executes a pending order at its limit, now: `quantity` more shares, or all that is left.
+
+        While shares remain the order stays `pending` and its charges are not posted. The
+        charges are those of the whole executed amount, so an order filled in parts moves
+        the same cash as one filled at once."""
         order = self.orders[number]
         if order["status"] != "pending":
             raise ValueError("Only a pending order can fill")
-        gross = order["quantity"] * order["limit"]
-        commission = (gross * COMMISSION).quantize(CENT)
-        fees = (commission, (commission * VAT).quantize(CENT), (gross * MARKET_FEE).quantize(CENT))
+        left = order["quantity"] - order["filled"]
+        quantity = left if quantity is None else quantity
+        if type(quantity) is not int or not 0 < quantity <= left:
+            raise ValueError("Invalid fill quantity")
+        gross = quantity * order["limit"]
+        fees = _fees(order["gross"] + gross)
+        charged = sum(fees) - sum(order["fees"] or ())
         self._tickets += 1
-        order.update(status="completed", filled=order["quantity"], gross=gross, fees=fees,
+        order.update(status="completed" if quantity == left else "pending", filled=order["filled"] + quantity,
+                     gross=order["gross"] + gross, fees=fees,
                      executed_at=self.now, changed=self.now, ticket=str(self._tickets))
         sign = 1 if order["side"] == "BUY" else -1
-        self.positions[order["symbol"]] = self.positions.get(order["symbol"], 0) + sign * order["quantity"]
-        self.cash += -sign * gross - sum(fees)
-        if post_charges:
+        self.positions[order["symbol"]] = self.positions.get(order["symbol"], 0) + sign * quantity
+        self.cash += -sign * gross - charged
+        if post_charges and order["status"] != "pending":
             self.post_charges(number)
 
     def post_charges(self, number: str) -> None:
-        """Posts the charge activity of an executed order (once)."""
+        """Posts the charge activity of an order that ended with executions (once)."""
         order = self.orders[number]
-        if not order["filled"] or order["charges_posted"]:
+        if order["status"] == "pending" or not order["filled"] or order["charges_posted"]:
             raise ValueError("Nothing to post")
         total = sum(order["fees"])
         net = -(order["gross"] + total) if order["side"] == "BUY" else order["gross"] - total
@@ -297,7 +315,7 @@ class SyntheticNewAPI:
 
     # -- account ------------------------------------------------------------------
     def _balances(self):
-        held = sum((o["quantity"] * o["limit"] * BUY_HOLD for o in self.orders.values()
+        held = sum(((o["quantity"] - o["filled"]) * o["limit"] * BUY_HOLD for o in self.orders.values()
                     if o["side"] == "BUY" and o["status"] == "pending"), Decimal(0))
 
         def block(t0):
@@ -416,6 +434,7 @@ class SyntheticNewAPI:
             return _error(404, "NOT_FOUND", "Unknown order")
         if order["status"] != "pending":
             return _error(422, "NOT_CANCELLABLE", "The order is no longer pending")
-        order.update(status="cancelled", changed=self.now)
+        # With executions, `completed` short of the request: the rest was cancelled.
+        order.update(status="completed" if order["filled"] else "cancelled", changed=self.now)
         self.writes.append(("DELETE", number, order["side"]))
         return _envelope({"order_id": number, "cancelled": True})
