@@ -161,6 +161,48 @@ def test_daily_loss_blocks_entries_but_keeps_positions_managed(rig):
     assert any(e['code']=='daily_loss_limit' for e in bot.runtime['incidents'])
 
 
+def daily_loss_incidents(bot):
+    return sum(e['code']=='daily_loss_limit' for e in bot.runtime['incidents'])
+
+
+def test_empty_account_cycle_does_not_trip_daily_loss_brake(tmp_path):
+    cfg=config(str(tmp_path));clock=Clock();broker=Broker(cfg);broker.cash=Decimal(0)
+    folder=tmp_path/'candidate'
+    ExecutionController.prepare(folder,cfg['account_id'],cash='0',fee_reserve=cfg['fee_reserve'])
+    with ExecutionController(folder,cfg['account_id'],broker) as controller:
+        bot=Candidate(controller,Market(clock),cfg,clock=clock);start(bot,clock)
+        bot.cycle()
+        assert Decimal(bot.runtime['opening_equity'])==0 and Decimal(bot.runtime['equity'])==0
+        assert not bot.runtime['risk_paused'] and not daily_loss_incidents(bot)
+        assert not broker.sent
+
+
+@pytest.mark.parametrize('opening,cash,paused',[
+    ('0','0',False),
+    ('100000','100000',False),
+    ('100000','97000.01',False),
+    ('100000','97000',True),
+    ('100000','96999.99',True),
+    ('100000','0',True),
+])
+def test_daily_loss_brake_threshold(rig,opening,cash,paused):
+    bot,c,*_=rig
+    c._state['cash']=cash;bot.runtime['opening_equity']=opening
+    bot._risk({});bot._risk({})
+    assert bot.runtime['risk_paused'] is paused
+    assert daily_loss_incidents(bot)==int(paused)
+
+
+def test_negative_equity_trips_brake_on_zero_baseline(rig):
+    bot,c,*_=rig
+    # The ledger rejects negative money, so only an impossible exit reserve can force equity below zero.
+    c._state.update(cash='0',positions={'GGAL':{'quantity':1,'cost':'90'}})
+    bot.config['fee_reserve']='2';bot.runtime['opening_equity']='0';bot._book_marks={'GGAL':{'bid':90}}
+    bot._risk({});bot._risk({})
+    assert Decimal(bot.runtime['equity'])==-90
+    assert bot.runtime['risk_paused'] and daily_loss_incidents(bot)==1
+
+
 def test_new_day_baseline_uses_previous_close_not_entry_cost_and_survives_restart(rig):
     bot,c,b,m,clock,cfg,folder=rig
     bot.cycle()
