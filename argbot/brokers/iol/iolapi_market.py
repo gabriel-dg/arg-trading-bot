@@ -11,9 +11,9 @@ returns. It never fills a field the API does not give:
   order size is not established, so the strict check is kept as it is;
 - `cantidadOperaciones` stays absent unless `count_trades_from_shares` is set. The
   new API has no trade count. With the option on, volume.shares (shares traded, not
-  trades) is copied into it; the entry liquidity rule, the quote evidence and the
-  advisor's "trades" field then carry shares. Off (the default), the entry liquidity
-  rule, if configured, admits no entry;
+  trades) is copied into it; the entry liquidity rule and the quote evidence then
+  carry shares. Off (the default), the entry liquidity rule, if configured, admits
+  no entry;
 - `volumenNominal` stays absent from quotes (the new quote has no nominal volume);
   daily bars carry it as `volume`.
 - `fechaHora` is the quote's last_updated. The book comes from /depth, a second

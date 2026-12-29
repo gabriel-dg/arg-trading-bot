@@ -4,6 +4,7 @@ Every value here is synthetic. No test calls a real model: a fake runner stands 
 the Claude Code CLI, and the symbols SYNA/SYNB are fictional.
 """
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -137,7 +138,8 @@ def test_off_by_default_and_the_reviewed_policy_cannot_be_loosened(tmp_path):
     assert base["enabled"] is False and base["orders_enabled"] is False and base["mode"] == "shadow_only"
     assert "entry_windows" not in base and "entry_cutoff" not in base
     assert base["context_url"] == "" and base["symbol_url_template"] == ""
-    for change in [dict(orders_enabled=True), dict(mode="live"), dict(model="other"), dict(max_calls_per_session=4),
+    for change in [dict(orders_enabled=True), dict(mode="live"), dict(model="other"),
+                   dict(model="claude-haiku-5-5"), dict(model=["claude-sonnet-5-6"]), dict(max_calls_per_session=4),
                    dict(tools=["WebSearch", "WebFetch", "Bash"]), dict(allowed_domains=["*"]),
                    dict(aggregator_domains=["not-allowed.example"]), dict(enabled="yes"),
                    dict(real_data_requires_session_authorization=False), dict(egress_scope="anything"),
@@ -177,6 +179,82 @@ def test_the_example_authorization_cannot_be_used_as_is(tmp_path):
     p = advisor.policy(EXAMPLE_POLICY, require_enabled=False)
     with pytest.raises(ValueError):
         advisor.authorization(ROOT / "configs/examples/advisor-authorization.example.json", NOW.date(), p, EXAMPLE_POLICY)
+
+
+def write_authorization(path, policy_sha256, *, model, prefix=b""):
+    a = dict(consent(), session=NOW.date().isoformat(), policy_sha256=policy_sha256, model=model,
+             max_calls_per_session=3)
+    path.write_bytes(prefix + json.dumps(a).encode("utf-8"))
+    return a
+
+
+def test_the_examples_name_the_current_model():
+    approval = json.loads((ROOT / "configs/examples/advisor-authorization.example.json").read_text(encoding="utf-8"))
+    assert advisor.REVIEWED_MODELS == ("claude-sonnet-5-6", "claude-sonnet-5-5")
+    assert reviewed()["model"] == approval["model"] == "claude-sonnet-5-6"
+
+
+@pytest.mark.parametrize("model,other", [("claude-sonnet-5-6", "claude-sonnet-5-5"),
+                                         ("claude-sonnet-5-5", "claude-sonnet-5-6")])
+def test_a_reviewed_model_is_bound_from_policy_to_answer(tmp_path, model, other):
+    path = policy_with(tmp_path, model=model)
+    p = advisor.policy(path)
+    approval = tmp_path / "authorization.json"
+    a = write_authorization(approval, advisor.digest(path), model=model)
+    assert advisor.authorization(approval, NOW.date(), p, path) == a
+    write_authorization(approval, advisor.digest(path), model=other)
+    with pytest.raises(ValueError, match="authorization"):
+        advisor.authorization(approval, NOW.date(), p, path)
+
+    def ask(folder, answered_by):
+        return advisor.infer(named(NOW), tmp_path / folder, p, approved=consent(), executable="fictional-claude",
+                             runner=fake_runner(requested=model, model=answered_by), clock=lambda: NOW)
+    assert ask("same", model)["model"] == model
+    with pytest.raises(RuntimeError, match="reviewed model"):
+        ask("other", other)
+
+
+# ---------------------------------------------------------------- UTF-8 BOM (Windows PowerShell 5.1)
+
+BOM = b"\xef\xbb\xbf"
+
+
+def test_a_leading_bom_is_accepted_and_the_hash_covers_the_exact_bytes(tmp_path):
+    path = policy_with(tmp_path)
+    plain, plain_sha = advisor.policy(path), hashlib.sha256(path.read_bytes()).hexdigest()
+    path.write_bytes(BOM + path.read_bytes())
+    p, sha = advisor.policy(path), hashlib.sha256(path.read_bytes()).hexdigest()
+    assert p == plain and advisor.digest(path) == sha != plain_sha
+    approval = tmp_path / "authorization.json"
+    a = write_authorization(approval, sha, model=p["model"], prefix=BOM)
+    assert advisor.authorization(approval, NOW.date(), p, path) == a
+    # The same policy without its BOM is a different file: its hash does not authorize this one.
+    write_authorization(approval, plain_sha, model=p["model"], prefix=BOM)
+    with pytest.raises(ValueError, match="authorization"):
+        advisor.authorization(approval, NOW.date(), p, path)
+
+
+def test_a_bom_does_not_loosen_the_policy(tmp_path):
+    path = policy_with(tmp_path, orders_enabled=True)
+    path.write_bytes(BOM + path.read_bytes())
+    with pytest.raises(ValueError, match="Unreviewed"):
+        advisor.policy(path)
+
+
+def test_only_one_leading_utf8_bom_is_accepted(tmp_path):
+    path = policy_with(tmp_path)
+    raw = path.read_bytes()
+    for content in (BOM + BOM + raw, raw + BOM, raw.decode("utf-8").encode("utf-16")):
+        path.write_bytes(content)
+        with pytest.raises(ValueError):
+            advisor.policy(path)
+
+
+def test_files_the_bot_writes_still_refuse_a_bom(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_bytes(BOM + b"{}")
+    with pytest.raises(ValueError):
+        advisor.read(path)
 
 
 # Prompt numbers outside the limits sentence: score scale, step list, 30-day horizon, 0-1 range.
@@ -391,7 +469,7 @@ def test_response_field_limits_are_told_and_enforced():
 # ---------------------------------------------------------------- inference with a fake CLI
 
 def fake_runner(*, denied=None, failure=False, seen=None, subtype=None, bad_id=False, verdict="ok",
-                sources=None, model="claude-sonnet-5-5"):
+                sources=None, model="claude-sonnet-5-6", requested="claude-sonnet-5-6"):
     def run(args, **kw):
         folder = Path(kw["stdout"].name).parent
         request = json.loads((folder / "request.json").read_text(encoding="utf-8"))
@@ -400,7 +478,7 @@ def fake_runner(*, denied=None, failure=False, seen=None, subtype=None, bad_id=F
         assert all(a.startswith("WebFetch(domain:") for a in allowed[1:]) and "WebFetch(domain:www.cnv.gov.ar)" in allowed
         assert "--strict-mcp-config" in args and "--disable-slash-commands" in args
         assert args[args.index("--permission-mode") + 1] == "dontAsk"
-        assert args[args.index("--model") + 1] == "claude-sonnet-5-5" and kw["timeout"] == 300
+        assert args[args.index("--model") + 1] == requested and kw["timeout"] == 300
         assert args[args.index("--effort") + 1] == "medium"
         schema = json.loads((folder / "schema.json").read_text(encoding="utf-8"))
         assert json.loads(args[args.index("--json-schema") + 1]) == schema
@@ -462,9 +540,9 @@ def test_blocked_reads_outside_allowed_sites_are_recorded_not_fatal(tmp_path):
     assert result["usage"]["denied_reads"] == ["https://example.com/x"]
 
 
-@pytest.mark.parametrize("denied,model", [([dict(tool_name="Bash", tool_input={})], "claude-sonnet-5-5"),
-                                          ([dict(tool_name="mcp__broker__place_order", tool_input={})], "claude-sonnet-5-5"),
-                                          ([], "claude-haiku-5-5")])
+@pytest.mark.parametrize("denied,model", [([dict(tool_name="Bash", tool_input={})], "claude-sonnet-5-6"),
+                                          ([dict(tool_name="mcp__broker__place_order", tool_input={})], "claude-sonnet-5-6"),
+                                          ([], "claude-haiku-5-5"), ([], "claude-sonnet-5-5")])
 def test_any_other_tool_attempt_or_model_is_rejected(tmp_path, denied, model):
     with pytest.raises(RuntimeError):
         infer(tmp_path, NOW, denied=denied, model=model)
@@ -611,7 +689,7 @@ def recording(tmp_path):
                       encoding="utf-8")
     approval = tmp_path / "authorization.json"
     approval.write_text(json.dumps(dict(consent(), session=NOW.date().isoformat(), policy_sha256=advisor.digest(policy),
-                                        model="claude-sonnet-5-5", max_calls_per_session=3)), encoding="utf-8")
+                                        model="claude-sonnet-5-6", max_calls_per_session=3)), encoding="utf-8")
     return path, config, policy, approval
 
 

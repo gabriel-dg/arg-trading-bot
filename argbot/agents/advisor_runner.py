@@ -35,13 +35,17 @@ from argbot.agents.advisor import (CONFIDENCE, EGRESS_SCOPE_NAMED as EGRESS_SCOP
                                    VERDICTS, prepare_named_request, validate_named_response)
 from argbot.agents.claude_cli import claude_executable, claude_result, command, run_claude, write_new
 from argbot.execution import ExecutionController, instant
-from argbot.files import access_failure, atomic_json, atomic_text, read_json
+from argbot.files import access_failure, atomic_json, atomic_text, read_bytes, read_json
 from argbot.lock import AccountLease, account_key
 from argbot.sessions import is_trading_day, require_reviewed
 from argbot.strategy.candidate import ART, session_end
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_POLICY = ROOT / "configs/examples/advisor.example.json"
+# The reviewed models: the current one, then the previous one, kept so a policy already in
+# use still runs and there is a way back. Each policy names exactly one, the authorization
+# must name the same one, and an answer from any other model is refused.
+REVIEWED_MODELS = ("claude-sonnet-5-6", "claude-sonnet-5-5")
 RESPONSE_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["request_id", "market_context", "verdicts"],
     "properties": {
@@ -82,6 +86,13 @@ class AdvisorDisabled(RuntimeError):
 
 def read(path):
     return read_json(path)
+
+
+def read_operator_json(path):
+    """The policy or authorization file. Unlike files the bot writes, people edit these, and
+    Windows PowerShell 5.1 saves UTF-8 with a BOM: one leading BOM is accepted. digest()
+    still hashes the exact bytes on disk, BOM included."""
+    return json.loads(read_bytes(path).decode("utf-8-sig"))
 
 
 def digest(path):
@@ -134,14 +145,14 @@ def reading_pages(p):
 def policy(path=DEFAULT_POLICY, *, require_enabled=True):
     """The reviewed policy. "enabled", allowed_domains, aggregator_domains, context_url
     and symbol_url_template may change (domains must be plain host names; the optional
-    reading URLs, if set, must be https and their hosts must be in allowed_domains);
-    anything else is refused. The entry schedule is the strategy config's own (see
-    schedule_matches)."""
-    p = read(path)
+    reading URLs, if set, must be https and their hosts must be in allowed_domains), and
+    model may be any of REVIEWED_MODELS; anything else is refused. The entry schedule is
+    the strategy config's own (see schedule_matches)."""
+    p = read_operator_json(path)
     domains = p.get("allowed_domains")
     aggregators = p.get("aggregator_domains")
     if (p.get("schema") != 2 or type(p.get("enabled")) is not bool or p.get("mode") != "shadow_only"
-            or p.get("model") != "claude-sonnet-5-5" or p.get("engine") != "claude-code-cli"
+            or p.get("model") not in REVIEWED_MODELS or p.get("engine") != "claude-code-cli"
             or p.get("reasoning_effort") != "medium"
             or p.get("max_calls_per_session") != 3 or p.get("analysis_timeout_seconds") != 300
             or p.get("max_queue_age_seconds") != 120 or p.get("session_end_ART") != "18:05"
@@ -186,7 +197,7 @@ def allowed_rules(p):
 
 def authorization(path, day, p, policy_path):
     """Your explicit consent for one session: this policy file, this model, this scope."""
-    a = read(path)
+    a = read_operator_json(path)
     if (a.get("session") != day.isoformat() or a.get("scope") != EGRESS_SCOPE
             or a.get("real_data_approved") is not True or not a.get("operator_reference")
             or a.get("policy_sha256") != digest(policy_path)

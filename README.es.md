@@ -409,12 +409,13 @@ Necesita dos cosas, las dos apagadas por defecto:
 2. El asesor en sí. Instalá Claude Code e iniciá sesión, para que `claude` esté en tu PATH
    (usa tu propio login y plan de Claude Code). Copiá `configs/examples/advisor.example.json`
    a `configs/local/advisor.json` y poné `"enabled": true`. El resto es la política revisada
-   (modelo `claude-sonnet-5-5`, esfuerzo `medium`, `shadow_only`, como máximo 3 consultas por
+   (modelo `claude-sonnet-5-6`, esfuerzo `medium`, `shadow_only`, como máximo 3 consultas por
    rueda, una por ventana de entrada, 300 s de límite, un lote de más de 120 s se saltea,
    `orders_enabled: false`); se pueden editar `allowed_domains`, `aggregator_domains` y las
    páginas de lectura opcionales (`context_url` y `symbol_url_template`, las dos vacías por
-   defecto). Las ventanas de entrada son las de tu estrategia: como máximo 3, y la rueda tiene
-   que terminar a las 18:00 o antes.
+   defecto). `model` también puede ser `claude-sonnet-5-5`, el modelo revisado anterior; no se
+   acepta ningún otro. Las ventanas de entrada son las de tu estrategia: como máximo 3, y la
+   rueda tiene que terminar a las 18:00 o antes.
 
 Cada rueda además necesita tu consentimiento explícito: copiá
 `configs/examples/advisor-authorization.example.json` a `configs/local/`, poné en `session`
@@ -426,6 +427,10 @@ python -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read(
 argbot advisor --state-dir state/live --config configs/local/mi.json \
   --policy configs/local/advisor.json --authorization configs/local/advisor-authorization.json
 ```
+
+El `model` de la autorización tiene que ser el de la política. Los dos archivos tienen que
+estar en UTF-8; se acepta un BOM inicial, que Windows PowerShell 5.1 agrega. El hash cubre los
+bytes exactos del archivo de política, BOM incluido: volvé a calcularlo cada vez que lo guardes.
 
 `--authorization` es obligatorio. Arrancá el asesor después del primer ciclo del bot en el
 día: se niega a arrancar si el estado no es de hoy, si el latido no está fresco o si la
