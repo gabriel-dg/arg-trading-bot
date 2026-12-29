@@ -7,6 +7,10 @@
 *.p12
 *token*.json
 .iol_token.json
+.bot_state.json
+.dev.vars*
+*.pfx
+id_rsa
 secrets/
 credentials*
 
@@ -27,6 +31,16 @@ execution-state.json
 clock.json
 .halt
 .stop
+execution-state.tmp
+*.private.json
+*.private.jsonl
+persistence-failures.jsonl
+alerts.jsonl
+*.lock
+*.db-wal
+*.sqlite-journal
+scratch/
+tmp/
 paper-*/
 ci-paper/
 
@@ -49,6 +63,7 @@ env/
 .vscode/
 .idea/
 .claude/
+CLAUDE.local.md
 .cursor/
 .local/
 *.swp

@@ -1,8 +1,8 @@
-"""Fallback sinAjustar del cache diario.
+"""sinAjustar fallback of the daily cache.
 
-IOL devuelve, para símbolos sin serie `ajustada` (CEDEARs, QB7, QB8, QB9), un
-tick por día con el resumen diario completo en apertura/maximo/minimo/volumenNominal.
-El agregador los ignoraba y colapsaba la barra a O=H=L=C → ATR ≈ 0.
+A symbol with no `ajustada` series can have one tick per day that carries the whole
+daily summary in apertura/maximo/minimo/volumenNominal. An aggregator that ignores
+those fields collapses the bar to O=H=L=C → ATR ≈ 0.
 """
 
 from argbot.strategy.daily import _de_sinajustar

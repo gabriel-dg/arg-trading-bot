@@ -38,7 +38,7 @@ def account_identity(payload):
 def normalize_account(payload, portfolio, operations):
     identity, account = account_identity(payload)
     # The executor trades a24horas. Top-level disponible is immediate cash,
-    # not the cumulative purchasing power for T1 (observed 2026-09-30).
+    # not the cumulative purchasing power for T1.
     balances = account['saldos']
     if not isinstance(balances, list):
         raise ValueError('Missing settlement balances')

@@ -49,7 +49,7 @@ DEFAULT_POLICY = ROOT / "configs/examples/advisor.example.json"
 # The reviewed models: the current one, then the previous one, kept so a policy already in
 # use still runs and there is a way back. Each policy names exactly one and the authorization
 # must name the same one. That model must appear in the run. The CLI may add a helper model
-# (seen in a real call: claude-haiku-5-5, for the web searches), which the authorization does
+# (seen in a test call: claude-haiku-5-5, for the web searches), which the authorization does
 # not name: only claude_cli.REVIEWED_HELPER_MODELS are accepted, the report records every
 # model with its tokens, and any other model makes the whole response fail.
 REVIEWED_MODELS = ("claude-sonnet-5-6", "claude-sonnet-5-5")

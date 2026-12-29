@@ -471,7 +471,7 @@ herramientas web y solo una está limitada: `WebFetch` puede leer páginas solo 
 suelen incluir los símbolos, van al proveedor de búsqueda, y sus resultados pueden venir de
 cualquier sitio. El prompt le pide al modelo que use sitios permitidos, pero eso es una
 instrucción, no un control. Además, la CLI puede delegar las búsquedas en un modelo
-auxiliar: en una consulta real, `claude-haiku-5-5` las hizo todas. La autorización nombra
+auxiliar: en una consulta de prueba, `claude-haiku-5-5` las hizo todas. La autorización nombra
 solo el modelo de la política, así que al autorizar una rueda también aceptás ese auxiliar.
 
 **Lecturas web y términos.** Si definís `context_url` y

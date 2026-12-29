@@ -1,7 +1,7 @@
 """Rule: a holding with an old last trade is valued with its live book.
 
-Fake market and broker, offline. QA9 traded ~0.7 times a minute: 27 reads that day had a
-last trade older than 300 s, all with a valid book, and each one blocked every new entry.
+Fake market and broker, offline. A thinly traded symbol can have a last trade older than
+300 s and still a valid book; without the rule, each such read blocks every new entry.
 """
 from copy import deepcopy
 from datetime import datetime, timedelta
@@ -197,7 +197,7 @@ def test_the_daily_brake_trips_on_a_real_drop_of_the_book(tmp_path):
 
 
 def test_recovery_passes_still_recheck_a_book_valued_holding(tmp_path):
-    # The live configuration has bounded recovery: 30 s, two passes per cycle.
+    # Bounded recovery: 30 s, two passes per cycle.
     bot, broker, market, clock = make(tmp_path, managed_recovery=dict(delay_seconds=30, max_attempts_per_cycle=2))
     held = hold(bot, broker, clock)
     old_trade(market, clock, {held[0]}, bid=88.5, ask=88.9)

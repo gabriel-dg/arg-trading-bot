@@ -1,8 +1,8 @@
-"""IOLClient contra respuestas IOL mockeadas (httpx.MockTransport).
+"""IOLClient against mocked IOL responses (httpx.MockTransport).
 
-Las shapes replican las observadas empíricamente:
-éxito 201 {"numeroOperacion"}, error Comprar 202 {ok, messages},
-error Vender 202 lista plana, historico vacío → IOLNoDataError.
+The mocked response shapes are:
+success 201 {"numeroOperacion"}, Comprar error 202 {ok, messages},
+Vender error 202 flat list, empty historico → IOLNoDataError.
 """
 
 import json
