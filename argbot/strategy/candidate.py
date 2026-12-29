@@ -934,7 +934,9 @@ class Candidate:
             self.runtime['entries_blocked'] = 'daily_baseline_unavailable'
             return False
         baseline = money(self.runtime['opening_equity'])
-        if not self.runtime['risk_paused'] and equity <= baseline*(1-money(self.config['max_daily_loss_pct'])):
+        # A zero baseline has nothing to lose: without this guard 0 <= 0 latches the brake.
+        if not self.runtime['risk_paused'] and ((baseline > 0 and equity <= baseline*(1-money(self.config['max_daily_loss_pct'])))
+                                                or equity < 0):
             self.runtime['risk_paused'] = True
             self._incident('daily_loss_limit')
         for oid, order in state['orders'].items():
