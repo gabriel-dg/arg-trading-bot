@@ -64,6 +64,13 @@ def read_json(path):
     return json.loads(read_bytes(path).decode("utf-8"))
 
 
+def read_operator_json(path):
+    """A policy or authorization file. Unlike files the bot writes, people edit these, and
+    Windows PowerShell 5.1 saves UTF-8 with a BOM: one leading BOM is accepted. A hash of
+    the file still covers the exact bytes on disk, BOM included."""
+    return json.loads(read_bytes(path).decode("utf-8-sig"))
+
+
 def atomic_text(path, text, *, sleep=time.sleep):
     """Write a sibling temporary file, then replace. A reader holding the target open on
     Windows can deny the replacement for a moment: only the replacement is retried."""

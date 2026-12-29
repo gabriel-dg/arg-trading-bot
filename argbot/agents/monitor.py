@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 from argbot.agents.claude_cli import claude_executable, claude_result, command, run_claude, write_new
 from argbot.brokers.paper import PAPER_ACCOUNT
 from argbot.execution import ExecutionController, instant
-from argbot.files import read_json
+from argbot.files import read_json, read_operator_json
 from argbot.lock import AccountLease, account_key
 from argbot.paper_session import load_config
 from argbot.sessions import is_trading_day, require_reviewed
@@ -33,6 +33,9 @@ from argbot.strategy.candidate import DEFAULT_MANAGED_QUOTE_AGE_SECONDS, session
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_POLICY = ROOT / "configs/examples/monitor.example.json"
+# The reviewed models: the current one, then the previous one, kept so a policy already in
+# use still runs and there is a way back. Each policy names exactly one.
+REVIEWED_MODELS = ("claude-sonnet-5-6", "claude-sonnet-5-5")
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["severity", "summary", "findings"],
           "properties": {"severity": {"type": "string", "enum": ["ok", "warning", "critical"]},
                          "summary": {"type": "string"}, "findings": {"type": "array", "items": {
@@ -110,10 +113,11 @@ def count(value):
 
 
 def policy(path=DEFAULT_POLICY, *, require_enabled=True):
-    """The reviewed policy. Only "enabled" may change; anything else is refused."""
-    p = read(path)
+    """The reviewed policy. "enabled" may change and model may be any of REVIEWED_MODELS;
+    anything else is refused."""
+    p = read_operator_json(path)
     if (p.get("schema") != 1 or type(p.get("enabled")) is not bool
-            or p.get("model") != "claude-sonnet-5-5" or p.get("engine") != "claude-code-cli"
+            or p.get("model") not in REVIEWED_MODELS or p.get("engine") != "claude-code-cli"
             or p.get("reasoning_effort") != "low"
             or p.get("interval_seconds") != 900 or p.get("max_checks_per_session") != 31
             or p.get("analysis_timeout_seconds") != 120 or p.get("mode") != "observe_only"

@@ -339,9 +339,10 @@ Viene apagado. Para activarlo:
    usa tu propio login y plan de Claude Code, y su uso cuenta contra ellos.
 2. Copiá `configs/examples/monitor.example.json` a `configs/local/monitor.json` y poné
    `"enabled": true`. El resto de los valores es la política revisada (modelo
-   `claude-sonnet-5-5`, esfuerzo `low`, un chequeo cada 900 s desde las 10:30 ART, máximo 31
+   `claude-sonnet-5-6`, esfuerzo `low`, un chequeo cada 900 s desde las 10:30 ART, máximo 31
    chequeos, timeout de 120 s, `observe_only`); el monitor se niega a correr si cambia
-   alguno.
+   alguno. La única excepción: `model` también puede ser `claude-sonnet-5-5`, el modelo
+   revisado anterior. El archivo tiene que estar en UTF-8; se acepta un BOM inicial.
 3. Correlo junto al bot, con el mismo `--config` que usa el bot:
 
 ```bash
@@ -380,8 +381,10 @@ se procesa bajo tus propios términos con Anthropic.
 herramientas, servidores MCP, configuración, comandos de barra ni sesión guardada, y
 recibe solo una lista corta de variables de entorno (PATH, HOME, carpetas temporales y de
 sistema de Windows, `CLAUDE_CONFIG_DIR`): no recibe las credenciales del broker ni una
-`ANTHROPIC_API_KEY`. Solo se acepta una respuesta del modelo revisado, con la forma JSON
-esperada y sin uso de herramientas. El modelo no puede bajar la severidad de una señal
+`ANTHROPIC_API_KEY`. Solo se acepta una respuesta si corrió el modelo de la política, con la
+forma JSON esperada y sin uso de herramientas. El único otro modelo que puede aparecer en la
+corrida es un auxiliar revisado de la CLI (`claude-haiku-5-5`); `usage.models`, en el informe,
+lista cada modelo con sus tokens. El modelo no puede bajar la severidad de una señal
 determinista, y un chequeo fallido se informa como crítico en vez de como bot sano.
 
 **Límites.** Lee solo el estado registrado: no prueba que el proceso siga vivo entre
@@ -462,8 +465,16 @@ primeros ocho de esos valores de cotización, con el alcance `named_public_marke
 Ahora el alcance es `named_derived_ratios_v3`, y se rechaza una política o una autorización
 con el anterior: volvé a copiar las dos desde `configs/examples/`.
 
-**Lecturas web y términos.** El modelo puede hacer búsquedas web (sus consultas, que suelen
-incluir los símbolos, van al proveedor de búsqueda) y leer páginas, pero solo de los sitios permitidos. Si definís `context_url` y
+**Las búsquedas web no se limitan a los sitios permitidos.** El modelo tiene dos
+herramientas web y solo una está limitada: `WebFetch` puede leer páginas solo de
+`allowed_domains`, mientras que `WebSearch` puede buscar en toda la web. Sus consultas, que
+suelen incluir los símbolos, van al proveedor de búsqueda, y sus resultados pueden venir de
+cualquier sitio. El prompt le pide al modelo que use sitios permitidos, pero eso es una
+instrucción, no un control. Además, la CLI puede delegar las búsquedas en un modelo
+auxiliar: en una consulta real, `claude-haiku-5-5` las hizo todas. La autorización nombra
+solo el modelo de la política, así que al autorizar una rueda también aceptás ese auxiliar.
+
+**Lecturas web y términos.** Si definís `context_url` y
 `symbol_url_template` (las dos vacías en el ejemplo), el prompt también nombra esas URLs
 https exactas y le dice al modelo que lea la página de contexto del día y una página de
 perfil por cada candidato; cada host tiene que estar ya en `allowed_domains`, y la plantilla
@@ -477,8 +488,13 @@ de mercado antes de enviar datos derivados a un tercero.
 **Cómo se acota al modelo.** Igual que en el monitor, la CLI corre desde una carpeta
 temporal vacía, sin servidores MCP, configuración, comandos de barra ni sesión guardada, y
 con un entorno corto sin credenciales del broker ni `ANTHROPIC_API_KEY`. Sus únicas
-herramientas son `WebSearch` y `WebFetch` limitada a `allowed_domains`; cualquier otro
-intento de herramienta u otro modelo invalida la respuesta. La respuesta tiene que repetir
+herramientas son `WebSearch`, sin límite de sitios, y `WebFetch`, limitada a
+`allowed_domains`; cualquier otro intento de herramienta invalida la respuesta. El modelo de
+la política tiene que aparecer en la corrida, y el único otro modelo aceptado es el auxiliar
+revisado `claude-haiku-5-5`: con cualquier otro falla la respuesta entera. En el informe,
+`usage.models` lista todos los modelos que declara la CLI con sus tokens; los tokens que
+están directamente en `usage` cubren solo el modelo de la política, mientras que
+`total_cost_usd` los cubre a todos. La respuesta tiene que repetir
 el id del pedido y respetar el esquema (market_context de hasta 800 caracteres, cada
 summary de hasta 500, como máximo 6 sources por candidato, cada url de hasta 400
 caracteres y cada date de hasta 40). Si algún campo supera su límite, se rechaza toda
@@ -487,7 +503,10 @@ veredictos de los otros símbolos). La ventana se consume, no hay reintento, y e
 de trading no se ve afectado porque el asesor solo observa. Un `veto` sin una fuente
 en un sitio permitido pasa a `sin_datos`, y uno apoyado solo en páginas de
 `aggregator_domains` queda marcado. Una
-consulta fallida consume su ventana: sin reintentos ni recuperación de ventanas pasadas.
+consulta fallida consume su ventana: sin reintentos ni recuperación de ventanas pasadas. Su
+informe conserva el tipo de excepción (`error_code`), una causa breve (`error_message`: solo
+texto fijo y códigos cortos, como el de salida o el nombre de un modelo; nunca rutas, el
+prompt ni la respuesta) y los tokens usados, si la CLI los informó.
 
 **Aviso.** El contenido web y la respuesta del modelo pueden estar equivocados, viejos o
 manipulados. Los veredictos son un experimento para evaluar después, no son asesoramiento
@@ -500,7 +519,8 @@ El modo live está apagado salvo que se lo encienda de manera deliberada, y la r
 
 0. Chequear que los términos del broker permitan el trading automatizado a través de su API.
 1. Copiar `configs/examples/strategy.example.json` a `configs/local/` (ignorado por git) y
-   cargar el universo propio, `assigned_capital` y cada parámetro.
+   cargar el universo propio, `assigned_capital` y cada parámetro. Guardarlo en UTF-8; se
+   acepta un BOM inicial, que Windows PowerShell 5.1 agrega.
 2. Poner en `account_id` la identidad que el adaptador de IOL informa para la cuenta:
    `IOL:inversion_Argentina_Pesos:<número de cuenta de IOL>`. El adaptador por
    defecto, `iolapi`, no puede leerla de la API nueva, así que la rueda prueba la cuenta de

@@ -15,7 +15,8 @@ DEFAULT_SESSION = date(2026, 10, 14)
 
 
 def load_config(path) -> dict:
-    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    """The strategy config. People edit it, so one leading UTF-8 BOM is accepted."""
+    cfg = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     return {k: v for k, v in cfg.items() if not k.startswith("_")}
 
 

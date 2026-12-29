@@ -6,12 +6,14 @@ liveness fields that say the state is current. It never uses the recorded quotes
 never reads the private cycle audit file next to the state, never creates an
 execution controller or a broker, and writes only its own reports.
 
-Per entry window, at most once, it asks the model, through the Claude Code CLI with
-web search and reads limited to the policy's allowed sites, for a verdict on each
-candidate. The request carries symbols, the source time, the mechanical signal and
-four derived ratios, never raw broker quote values (see
-argbot.agents.advisor.prepare_named_request). Verdicts are recorded for later
-evaluation and never change what the bot does.
+Per entry window, at most once, it asks the model, through the Claude Code CLI, for a
+verdict on each candidate. The model can read pages (WebFetch) only on the policy's
+allowed sites, but its web searches (WebSearch) are not limited to them: queries, which
+usually include the symbols, reach the search provider, and results can come from any
+site. The CLI may run a helper model for those searches. The request carries symbols,
+the source time, the mechanical signal and four derived ratios, never raw broker quote
+values (see argbot.agents.advisor.prepare_named_request). Verdicts are recorded for
+later evaluation and never change what the bot does.
 
 To opt in: copy configs/examples/advisor.example.json to configs/local/advisor.json,
 set "enabled": true, and write a per-session authorization file (see the README).
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -33,9 +36,10 @@ from argbot.agents.advisor import (CONFIDENCE, EGRESS_SCOPE_NAMED as EGRESS_SCOP
                                    NAMED_REQUEST_SCHEMA, named_prompt, REASONS, SOURCE_DATE_MAX_CHARS,
                                    SOURCE_URL_MAX_CHARS, SOURCES_MAX_ITEMS, SUMMARY_MAX_CHARS, SYMBOL_PLACEHOLDER,
                                    VERDICTS, prepare_named_request, validate_named_response)
-from argbot.agents.claude_cli import claude_executable, claude_result, command, run_claude, write_new
+from argbot.agents.claude_cli import (claude_executable, claude_result, command, retained_failure_codes,
+                                      retained_usage, run_claude, write_new)
 from argbot.execution import ExecutionController, instant
-from argbot.files import access_failure, atomic_json, atomic_text, read_bytes, read_json
+from argbot.files import access_failure, atomic_json, atomic_text, read_json, read_operator_json
 from argbot.lock import AccountLease, account_key
 from argbot.sessions import is_trading_day, require_reviewed
 from argbot.strategy.candidate import ART, session_end
@@ -43,8 +47,11 @@ from argbot.strategy.candidate import ART, session_end
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_POLICY = ROOT / "configs/examples/advisor.example.json"
 # The reviewed models: the current one, then the previous one, kept so a policy already in
-# use still runs and there is a way back. Each policy names exactly one, the authorization
-# must name the same one, and an answer from any other model is refused.
+# use still runs and there is a way back. Each policy names exactly one and the authorization
+# must name the same one. That model must appear in the run. The CLI may add a helper model
+# (seen in a real call: claude-haiku-5-5, for the web searches), which the authorization does
+# not name: only claude_cli.REVIEWED_HELPER_MODELS are accepted, the report records every
+# model with its tokens, and any other model makes the whole response fail.
 REVIEWED_MODELS = ("claude-sonnet-5-6", "claude-sonnet-5-5")
 RESPONSE_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["request_id", "market_context", "verdicts"],
@@ -86,13 +93,6 @@ class AdvisorDisabled(RuntimeError):
 
 def read(path):
     return read_json(path)
-
-
-def read_operator_json(path):
-    """The policy or authorization file. Unlike files the bot writes, people edit these, and
-    Windows PowerShell 5.1 saves UTF-8 with a BOM: one leading BOM is accepted. digest()
-    still hashes the exact bytes on disk, BOM included."""
-    return json.loads(read_bytes(path).decode("utf-8-sig"))
 
 
 def digest(path):
@@ -191,7 +191,10 @@ def schedule_matches(cfg, p):
 
 
 def allowed_rules(p):
-    """Search anywhere (results are data); read pages only from the reviewed sites."""
+    """WebSearch is not limited to the allowed sites: queries (usually with symbols) reach
+    the search provider and results can come from any site. Only WebFetch is limited, to
+    allowed_domains. The prompt asks the model to stay on allowed sites; that is an
+    instruction, not a control."""
     return ["WebSearch", *("WebFetch(domain:" + d + ")" for d in p["allowed_domains"])]
 
 
@@ -241,7 +244,8 @@ def infer(request, folder, p, *, approved=None, runner=subprocess.run, executabl
     args = command(executable, schema, p, SYSTEM, tools=p["tools"], allowed=allowed_rules(p))
     completed = run_claude(args, prompt, folder, p, runner)
     if completed.returncode:
-        raise RuntimeError("Advisor inference failed")
+        raise RuntimeError(f"Advisor inference failed (exit code {completed.returncode}, "
+                           f"{retained_failure_codes(folder / 'result.json')})")
     write_new(folder / "analysis.json", claude_result(folder / "result.json", p, allow_denied=("WebFetch",))[0])
     result = read_result(folder, request, p, received_at=clock())
     write_new(folder / "validated.json", result)
@@ -318,6 +322,39 @@ def window_end(p, index):
     return time.fromisoformat(windows[index + 1] if index < len(windows) - 1 else p["entry_cutoff"])
 
 
+# The only exception texts a failed report may repeat, optionally followed by short codes in
+# parentheses. Any other text could quote a path, the prompt or the response.
+FAILURE_MESSAGES = frozenset((
+    "Named advisor not authorized", "Invalid candidate set", "Unexpected advisor input fields", "Invalid symbol",
+    "Advisor source is stale or future", "Invalid mechanical signal", "Invalid normalized features",
+    "Features outside contract", "Repeated candidate", "Unexpected outgoing request fields",
+    "Outgoing request not canonical", "Advisor prompt limit exceeded", "Claude Code CLI missing",
+    "Advisor inference failed", "Model run reported failure", "Unexpected model tool or action",
+    "Answer not produced by the reviewed model", "Unreviewed model in the run", "Invalid analysis response",
+    "Retained answer changed", "Advisor result before request", "Advisor response binding mismatch",
+    "Invalid market context", "Incomplete advisor response", "Invalid advisor verdict"))
+FAILURE_MESSAGE_MAX_CHARS = 300
+
+
+def failure_message(exc):
+    """A short cause for the failed report: fixed text and codes only. For example, the text
+    of TimeoutExpired holds the whole command, and that of an OSError a path."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"Claude Code CLI timed out after {exc.timeout} s"
+    if isinstance(exc, OSError):
+        return f"Operating system error ({errno.errorcode.get(exc.errno, 'no code')})"
+    if isinstance(exc, json.JSONDecodeError):
+        return f"Invalid JSON (line {exc.lineno}, column {exc.colno})"
+    if isinstance(exc, UnicodeError):
+        return "Invalid text encoding"
+    text = str(exc)
+    fixed, _, codes = text.partition(" (")
+    if (fixed in FAILURE_MESSAGES and len(text) <= FAILURE_MESSAGE_MAX_CHARS
+            and (not codes or re.fullmatch(r"[A-Za-z0-9._:@\[\], -]+\)", codes))):
+        return text
+    return "Unlisted error, text withheld"
+
+
 def process_batch(out, batch, p, approved, *, now, analyzer=infer):
     window = batch["window"]
     day = now.astimezone(ART).date()
@@ -334,6 +371,7 @@ def process_batch(out, batch, p, approved, *, now, analyzer=infer):
         return None
     write_new(claim, dict(window=window, claimed_at=now.isoformat(), captured_at=captured.isoformat()))
     report = dict(window=window, captured_at=captured.isoformat(), status="skipped", orders_authorized=False)
+    folder = Path(out) / "model" / window.replace(":", "")
     try:
         if (now - captured).total_seconds() > p["max_queue_age_seconds"]:
             report["status"] = "skipped_queue_expired"
@@ -341,13 +379,16 @@ def process_batch(out, batch, p, approved, *, now, analyzer=infer):
             report["status"] = "skipped_no_valid_candidates"
         else:
             request = prepare_named_request(named_rows(batch), now=captured, authorization=approved)
-            result = analyzer(request, Path(out) / "model" / window.replace(":", ""), p, approved=approved)
+            result = analyzer(request, folder, p, approved=approved)
             signals = {r["symbol"]: r["mechanical_signal"] for r in request["candidates"]}
             report.update(result, status="recorded")
             report["verdicts"] = [dict(row, mechanical_signal=signals[row["symbol"]]) for row in result["verdicts"]]
             report["comparison_note"] = "Shadow only: a veto here never changed an order. Evaluate later."
     except Exception as exc:
-        report.update(status="failed", error_code=type(exc).__name__)
+        report.update(status="failed", error_code=type(exc).__name__, error_message=failure_message(exc))
+        usage = retained_usage(folder / "result.json")
+        if usage:  # A refused answer still used tokens, maybe on a model nobody reviewed.
+            report["usage"] = usage
     write_new(Path(out) / (window.replace(":", "") + ".report.private.json"), report)
     display(out, report)
     return report
