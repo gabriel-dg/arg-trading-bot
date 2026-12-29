@@ -145,15 +145,16 @@ def test_blocked_cycle_is_not_misreported_as_process_exit(recording, status, blo
         assert not any(s["severity"] == "critical" for s in signals)
 
 
-def claude_answer(answer, *, model="claude-sonnet-5-5", denials=(), subtype="success"):
+def claude_answer(answer, *, model="claude-sonnet-5-6", extra=(), denials=(), subtype="success"):
     return dict(type="result", subtype=subtype, is_error=subtype != "success", structured_output=answer,
-                modelUsage={model: {"inputTokens": 100, "outputTokens": 10}}, permission_denials=list(denials),
+                modelUsage={name: {"inputTokens": 100, "outputTokens": 10} for name in (model, *extra)},
+                permission_denials=list(denials),
                 usage={"input_tokens": 100, "output_tokens": 10}, total_cost_usd=0.01)
 
 
-def fake_runner(*, tool=False, returncode=0, model="claude-sonnet-5-5", seen=None):
+def fake_runner(*, tool=False, returncode=0, model="claude-sonnet-5-6", requested="claude-sonnet-5-6", extra=(), seen=None):
     def run(args, **kwargs):
-        assert args[1] == "-p" and args[args.index("--model") + 1] == "claude-sonnet-5-5"
+        assert args[1] == "-p" and args[args.index("--model") + 1] == requested
         assert args[args.index("--effort") + 1] == "low"
         assert args[args.index("--tools") + 1] == "" and "--strict-mcp-config" in args
         assert args[args.index("--permission-mode") + 1] == "dontAsk" and "--no-session-persistence" in args
@@ -164,7 +165,7 @@ def fake_runner(*, tool=False, returncode=0, model="claude-sonnet-5-5", seen=Non
         if seen is not None:
             seen.update(env=kwargs["env"], prompt=kwargs["input"])
         answer = dict(severity="ok", summary="Resumen ficticio", findings=[])
-        kwargs["stdout"].write(json.dumps(claude_answer(answer, model=model,
+        kwargs["stdout"].write(json.dumps(claude_answer(answer, model=model, extra=extra,
                                                         denials=[{"tool_name": "Bash"}] if tool else ())))
         kwargs["stdout"].flush()
         return SimpleNamespace(returncode=returncode)
@@ -186,15 +187,58 @@ def test_model_cannot_downgrade_deterministic_critical_and_secrets_not_in_env(tm
     assert seen["prompt"].startswith(m.PROMPT)
 
 
-@pytest.mark.parametrize("mode", ["tool", "failed", "other_model"])
+@pytest.mark.parametrize("mode", ["tool", "failed", "other_model", "extra_model"])
 def test_failed_model_or_unexpected_tool_never_reports_success(tmp_path, mode, enabled):
     folder = tmp_path / "review"
     with pytest.raises(RuntimeError):
         m.analyze({"deterministic_signals": []}, folder, m.policy(enabled),
                   runner=fake_runner(tool=mode == "tool", returncode=2 if mode == "failed" else 0,
-                                     model="claude-haiku-5-5" if mode == "other_model" else "claude-sonnet-5-5"),
+                                     model="claude-haiku-5-5" if mode == "other_model" else "claude-sonnet-5-6",
+                                     extra=["claude-opus-5-6"] if mode == "extra_model" else ()),
                   executable="synthetic-claude")
     assert not (folder / "report.json").exists()
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-5-6", "claude-sonnet-5-5"])
+def test_both_reviewed_models_run_and_the_example_names_the_current_one(tmp_path, model):
+    assert m.REVIEWED_MODELS == ("claude-sonnet-5-6", "claude-sonnet-5-5")
+    base = json.loads(EXAMPLE_POLICY.read_text(encoding="utf-8"))
+    assert base["model"] == "claude-sonnet-5-6"
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps(dict(base, enabled=True, model=model)), encoding="utf-8")
+    result = m.analyze({"deterministic_signals": []}, tmp_path / "review", m.policy(path),
+                       runner=fake_runner(model=model, requested=model, extra=["claude-haiku-5-5"]),
+                       executable="synthetic-claude")
+    assert result["severity"] == "ok" and set(result["usage"]["models"]) == {model, "claude-haiku-5-5"}
+
+
+def test_the_policy_and_the_strategy_config_accept_one_leading_bom(tmp_path, enabled, recording):
+    state, cfg, _ = recording
+    bom = b"\xef\xbb\xbf"
+    plain, raw = m.policy(enabled), enabled.read_bytes()
+    enabled.write_bytes(bom + raw)
+    assert m.policy(enabled) == plain
+    config = write_config(tmp_path, cfg)
+    bound, raw_config = m.bind(state.parent, config), config.read_bytes()
+    config.write_bytes(bom + raw_config)
+    assert m.bind(state.parent, config) == bound
+    enabled.write_bytes(bom + bom + raw)
+    config.write_bytes(bom + bom + raw_config)
+    for load in (lambda: m.policy(enabled), lambda: m.bind(state.parent, config)):
+        with pytest.raises(ValueError):
+            load()
+    # The state is written by the bot, never by hand: a BOM there is still an error.
+    state.write_bytes(bom + state.read_bytes())
+    with pytest.raises(ValueError):
+        m.read(state)
+
+
+def test_a_bom_does_not_loosen_the_monitor_policy(tmp_path):
+    p = dict(json.loads(EXAMPLE_POLICY.read_text(encoding="utf-8")), enabled=True, mode="act")
+    path = tmp_path / "loose.json"
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps(p).encode("utf-8"))
+    with pytest.raises(ValueError, match="Unreviewed"):
+        m.policy(path)
 
 
 def test_off_by_default_and_reviewed_policy_cannot_be_loosened(tmp_path, recording):
@@ -203,7 +247,8 @@ def test_off_by_default_and_reviewed_policy_cannot_be_loosened(tmp_path, recordi
         m.policy(m.DEFAULT_POLICY)
     with pytest.raises(m.MonitorDisabled):
         m.once(path.parent, tmp_path / "unused.json")
-    for key, value in (("interval_seconds", 60), ("model", "another-model"), ("mode", "act"), ("enabled", "yes")):
+    for key, value in (("interval_seconds", 60), ("model", "another-model"), ("model", "claude-haiku-5-5"),
+                       ("mode", "act"), ("enabled", "yes")):
         p = json.loads(EXAMPLE_POLICY.read_text(encoding="utf-8"))
         p.update(enabled=True)
         p[key] = value

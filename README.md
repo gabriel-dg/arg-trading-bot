@@ -327,9 +327,11 @@ It is off by default. To opt in:
 1. Install Claude Code and sign in, so `claude` is on your PATH. The monitor runs on your
    own Claude Code login and plan, and its usage counts against them.
 2. Copy `configs/examples/monitor.example.json` to `configs/local/monitor.json` and set
-   `"enabled": true`. The other values are the reviewed policy (model `claude-sonnet-5-5`,
+   `"enabled": true`. The other values are the reviewed policy (model `claude-sonnet-5-6`,
    effort `low`, one check every 900 s from 10:30 ART, at most 31 checks, 120 s timeout,
-   `observe_only`); the monitor refuses to run if any of them changes.
+   `observe_only`); the monitor refuses to run if any of them changes. The one exception:
+   `model` may also be `claude-sonnet-5-5`, the previous reviewed model. The file must be
+   UTF-8; a leading BOM is accepted.
 3. Run it next to the bot, with the same `--config` the bot uses:
 
 ```bash
@@ -366,8 +368,10 @@ with Anthropic.
 MCP servers, settings, slash commands or saved session, and receives only a short list of
 environment variables (PATH, HOME, temporary and Windows system folders,
 `CLAUDE_CONFIG_DIR`): broker credentials and any `ANTHROPIC_API_KEY` are not passed. An
-answer is accepted only from the reviewed model, with the expected JSON shape and no tool
-use. The model cannot lower the severity of a deterministic signal, and a failed check is
+answer is accepted only if the policy's model ran, with the expected JSON shape and no tool
+use. The only other model that may appear in the run is a reviewed helper of the CLI
+(`claude-haiku-5-5`); `usage.models` in the report lists each model with its tokens. The
+model cannot lower the severity of a deterministic signal, and a failed check is
 reported as critical instead of as a healthy bot.
 
 **Limits.** It reads recorded state only: it does not prove the process is alive between
@@ -444,9 +448,15 @@ values, under the scope `named_public_market_data_v2`. The scope is now
 `named_derived_ratios_v3`, and a policy or authorization file with the old one is refused:
 copy both again from `configs/examples/`.
 
-**Web reads and terms.** The model may run web searches (their queries, which usually
-include the symbols, go to the search provider) and read pages, but only from the allowed
-sites. If you set `context_url` and
+**Web searches are not limited to the allowed sites.** The model has two web tools, and
+only one is limited: `WebFetch` can read pages only on `allowed_domains`, while `WebSearch`
+can search the whole web. Its queries, which usually include the symbols, go to the search
+provider, and its results can come from any site. The prompt asks the model to use allowed
+sites, but that is an instruction, not a control. The CLI may also hand the searches to a
+helper model: in a real call `claude-haiku-5-5` did all of them. The authorization names
+only the policy's model, so by authorizing a session you also accept that helper.
+
+**Web reads and terms.** If you set `context_url` and
 `symbol_url_template` (both empty in the example), the prompt also names those exact https
 URLs and tells the model to fetch the day's context page and one profile page per candidate
 symbol; each host must already be in `allowed_domains`, and the template must contain
@@ -460,8 +470,12 @@ sending derived data to a third party.
 **How the model is boxed in.** As with the monitor, the CLI runs from an empty temporary
 folder, with no MCP servers, settings, slash commands or saved session, and a short
 environment without broker credentials or `ANTHROPIC_API_KEY`. Its only tools are
-`WebSearch` and `WebFetch` limited to `allowed_domains`; any other tool attempt or another
-model rejects the answer. The answer must echo the request id and match the schema
+`WebSearch`, with no site limit, and `WebFetch`, limited to `allowed_domains`; any other
+tool attempt rejects the answer. The policy's model must appear in the run, and the only
+other model accepted is the reviewed helper `claude-haiku-5-5`: any other one makes the
+whole response fail. The report's `usage.models` lists every model the CLI reports with its
+tokens; the token counts directly under `usage` cover the policy's model only, while
+`total_cost_usd` covers all of them. The answer must echo the request id and match the schema
 (market_context at most 800 characters, each summary at most 500, at most 6 sources per
 candidate, each url at most 400 characters and each date at most 40). If any field
 exceeds its limit, the whole advisor response for that window is rejected (fail-closed:
@@ -469,7 +483,9 @@ verdicts for the other symbols are dropped too). The window is consumed, there i
 retry, and the trading bot is unaffected because the advisor only observes. A `veto`
 without a source on an allowed site becomes `sin_datos`, and one resting only on an
 `aggregator_domains` page is tagged. A failed call consumes its window: no retries, no
-backfill.
+backfill. Its report keeps the exception type (`error_code`), a short cause
+(`error_message`: fixed text and short codes only, such as an exit code or a model
+name; never paths, the prompt or the response) and the tokens used, if the CLI reported them.
 
 **Disclaimer.** Web content and model output can be wrong, stale or manipulated. The
 verdicts are an experiment to evaluate later, not financial advice and not a trading
@@ -481,7 +497,8 @@ Live mode is off unless you deliberately turn it on, and it is your responsibili
 
 0. Check that your broker's terms allow automated trading through its API.
 1. Copy `configs/examples/strategy.example.json` to `configs/local/` (gitignored), set
-   your own universe, `assigned_capital` and every parameter.
+   your own universe, `assigned_capital` and every parameter. Save it as UTF-8; a leading
+   BOM, which Windows PowerShell 5.1 adds, is accepted.
 2. Set `account_id` to the identity the IOL adapter reports for your account:
    `IOL:inversion_Argentina_Pesos:<your IOL account number>`. The default `iolapi`
    adapter cannot read it from the new API, so the session proves the account in another

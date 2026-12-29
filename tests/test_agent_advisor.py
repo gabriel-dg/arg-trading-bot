@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -217,6 +218,13 @@ def test_a_reviewed_model_is_bound_from_policy_to_answer(tmp_path, model, other)
 # ---------------------------------------------------------------- UTF-8 BOM (Windows PowerShell 5.1)
 
 BOM = b"\xef\xbb\xbf"
+
+
+def test_the_docs_say_that_web_search_is_not_limited_to_the_allowed_sites():
+    assert advisor.allowed_rules(dict(allowed_domains=["a.example"])) == ["WebSearch", "WebFetch(domain:a.example)"]
+    assert "not limited to the allowed sites" in advisor.allowed_rules.__doc__
+    assert "not limited to the allowed sites" in (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "no se limitan a los sitios permitidos" in (ROOT / "README.es.md").read_text(encoding="utf-8")
 
 
 def test_a_leading_bom_is_accepted_and_the_hash_covers_the_exact_bytes(tmp_path):
@@ -468,8 +476,15 @@ def test_response_field_limits_are_told_and_enforced():
 
 # ---------------------------------------------------------------- inference with a fake CLI
 
+def model_usage(*models):
+    """modelUsage as the CLI reports it, with fictional numbers: the n-th model used n * 100 input tokens."""
+    return {name: dict(inputTokens=100 * n, outputTokens=10 * n, cacheReadInputTokens=5, cacheCreationInputTokens=6,
+                       webSearchRequests=n - 1, costUSD=.01 * n, contextWindow=1000000, provider="firstParty")
+            for n, name in enumerate(models, 1)}
+
+
 def fake_runner(*, denied=None, failure=False, seen=None, subtype=None, bad_id=False, verdict="ok",
-                sources=None, model="claude-sonnet-5-6", requested="claude-sonnet-5-6"):
+                sources=None, model="claude-sonnet-5-6", requested="claude-sonnet-5-6", helpers=()):
     def run(args, **kw):
         folder = Path(kw["stdout"].name).parent
         request = json.loads((folder / "request.json").read_text(encoding="utf-8"))
@@ -499,7 +514,7 @@ def fake_runner(*, denied=None, failure=False, seen=None, subtype=None, bad_id=F
         if bad_id:
             result["request_id"] = result["request_id"][:-1]
         kw["stdout"].write(json.dumps(dict(type="result", subtype=subtype or "success", is_error=bool(subtype),
-                                           structured_output=result, modelUsage={model: {}},
+                                           structured_output=result, modelUsage=model_usage(model, *helpers),
                                            permission_denials=list(denied or []),
                                            usage={"input_tokens": 100, "output_tokens": 10}, total_cost_usd=0.01)))
         kw["stdout"].flush()
@@ -546,6 +561,102 @@ def test_blocked_reads_outside_allowed_sites_are_recorded_not_fatal(tmp_path):
 def test_any_other_tool_attempt_or_model_is_rejected(tmp_path, denied, model):
     with pytest.raises(RuntimeError):
         infer(tmp_path, NOW, denied=denied, model=model)
+
+
+def test_every_model_is_recorded_with_its_tokens_and_the_reviewed_helper_is_accepted(tmp_path):
+    assert claude_cli.REVIEWED_HELPER_MODELS == ("claude-haiku-5-5",)
+    result = infer(tmp_path, NOW, helpers=["claude-haiku-5-5"])
+    assert result["model"] == "claude-sonnet-5-6" and result["usage"]["input_tokens"] == 100
+    assert result["usage"]["models"] == {
+        "claude-sonnet-5-6": dict(input_tokens=100, output_tokens=10, cache_creation_input_tokens=6,
+                                  cache_read_input_tokens=5, web_search_requests=0, cost_usd=.01),
+        "claude-haiku-5-5": dict(input_tokens=200, output_tokens=20, cache_creation_input_tokens=6,
+                                 cache_read_input_tokens=5, web_search_requests=1, cost_usd=.02)}
+
+
+@pytest.mark.parametrize("helpers", [["claude-opus-5-6"], ["claude-haiku-5-5", "claude-sonnet-5-5"],
+                                     ["claude-haiku-5-5-20990101"], ["C:/private folder/x"]])
+def test_any_unreviewed_model_fails_the_window_and_its_tokens_are_kept(tmp_path, helpers):
+    report = advisor.process_batch(tmp_path, batch(NOW), reviewed(), consent(), now=NOW,
+                                   analyzer=cli(helpers=helpers))
+    assert report["status"] == "failed" and report["error_code"] == "RuntimeError" and "verdicts" not in report
+    shown = "unrecognized" if "/" in helpers[-1] else helpers[-1]
+    assert report["error_message"] == f"Unreviewed model in the run ({shown})"
+    assert len(report["usage"]["models"]) == 1 + len(helpers)
+    assert report["usage"]["models"]["claude-sonnet-5-6"]["input_tokens"] == 100
+    saved = (tmp_path / "1145.report.private.json").read_text(encoding="utf-8")
+    assert json.loads(saved) == report and "private folder" not in saved
+    assert not (tmp_path / "model/1145/validated.json").exists()
+
+
+# ---------------------------------------------------------------- failure messages
+
+def cli(**options):
+    """An analyzer that runs the real infer() against the fake CLI."""
+    def analyzer(request, folder, p, **kw):
+        return advisor.infer(request, folder, p, **kw, runner=options.pop("runner", None) or fake_runner(**options),
+                             executable="fictional-claude", clock=lambda: NOW)
+    return analyzer
+
+
+def failed(out, **options):
+    report = advisor.process_batch(out, batch(NOW), reviewed(), consent(), now=NOW, analyzer=cli(**options))
+    assert report["status"] == "failed"
+    return report
+
+
+@pytest.mark.parametrize("options,message", [
+    (dict(subtype="error_max_turns"), "Model run reported failure (subtype error_max_turns)"),
+    (dict(subtype="SECRET free text"), "Model run reported failure (subtype unrecognized)"),
+    (dict(failure=True), "Advisor inference failed (exit code 2, subtype success)"),
+    (dict(denied=[dict(tool_name="Bash")]), "Unexpected model tool or action"),
+    (dict(bad_id=True), "Advisor response binding mismatch")])
+def test_a_failed_report_keeps_a_short_cause(tmp_path, options, message):
+    assert failed(tmp_path, **options)["error_message"] == message
+
+
+def test_a_timeout_or_a_broken_result_never_copies_the_prompt_or_the_output(tmp_path):
+    def timeout(args, **kw):
+        raise subprocess.TimeoutExpired(args, kw["timeout"], output="SECRET")
+
+    def garbage(args, **kw):
+        kw["stdout"].write("SECRET not json")
+        return SimpleNamespace(returncode=0)
+
+    def crash(args, **kw):
+        kw["stdout"].write("SECRET not json")
+        return SimpleNamespace(returncode=1)
+    for name, runner, message in (("a", timeout, "Claude Code CLI timed out after 300 s"),
+                                  ("b", garbage, "Invalid JSON (line 1, column 1)"),
+                                  ("c", crash, "Advisor inference failed (exit code 1, no JSON result)")):
+        (tmp_path / name).mkdir()
+        report = failed(tmp_path / name, runner=runner)
+        assert report["error_message"] == message and "usage" not in report
+
+
+@pytest.mark.parametrize("exc", [
+    ValueError("Invalid isoformat string: 'RESPONSE SECRET'"), RuntimeError("SECRET at C:/Users/someone/.env"),
+    KeyError("SECRET"), FileNotFoundError(2, "No such file", "C:/Users/someone/SECRET.json"),
+    RuntimeError("Model run reported failure (SECRET/path)"), RuntimeError("Model run reported failure (" + "SECRET " * 90 + ")"),
+    UnicodeDecodeError("utf-8", b"SECRET\xff", 6, 7, "invalid start byte")])
+def test_unlisted_exception_text_is_withheld(exc):
+    message = advisor.failure_message(exc)
+    assert 0 < len(message) <= advisor.FAILURE_MESSAGE_MAX_CHARS and "SECRET" not in message and "/" not in message
+
+
+def test_every_fixed_error_of_the_call_path_is_listed():
+    """A new `raise X("text")` on this path must be listed, or its cause is lost in the report."""
+    import ast
+    import inspect
+    raised = set()
+    for function in (prepare_named_request, validate_named_response, advisor.validate_egress, advisor.infer,
+                     advisor.read_result, claude_cli.claude_result):
+        for node in ast.walk(ast.parse(inspect.getsource(function))):
+            if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                text = node.exc.args[0]
+                text = text.values[0] if isinstance(text, ast.JoinedStr) else text
+                raised.add(text.value.split(" (")[0])
+    assert raised == set(advisor.FAILURE_MESSAGES)
 
 
 @pytest.mark.parametrize("url,kept", [("https://www.cnv.gov.ar/hecho/1", True), ("https://foro.example.com/x", False),
