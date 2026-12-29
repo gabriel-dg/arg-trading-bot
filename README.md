@@ -453,7 +453,7 @@ only one is limited: `WebFetch` can read pages only on `allowed_domains`, while 
 can search the whole web. Its queries, which usually include the symbols, go to the search
 provider, and its results can come from any site. The prompt asks the model to use allowed
 sites, but that is an instruction, not a control. The CLI may also hand the searches to a
-helper model: in a real call `claude-haiku-5-5` did all of them. The authorization names
+helper model: in a test call `claude-haiku-5-5` did all of them. The authorization names
 only the policy's model, so by authorizing a session you also accept that helper.
 
 **Web reads and terms.** If you set `context_url` and

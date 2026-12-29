@@ -23,7 +23,7 @@ def make(tmp_path, rule=True, lag=None, start_at=None, moving=False):
     """Each quote read takes one second of the bot's monotonic clock (and of the wall clock
     if `moving`); `lag(symbol, n)` ages a read."""
     cfg = config(str(tmp_path))
-    cfg['opportunity_scan_seconds'] = 20  # as in the live configuration
+    cfg['opportunity_scan_seconds'] = 20  # scan every 20 s
     if rule:
         cfg['window_scan'] = deepcopy(RULE)
     clock = Clock(); market = Market(clock); broker = Broker(cfg)

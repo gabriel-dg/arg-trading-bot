@@ -21,7 +21,7 @@ from argbot.execution import ExecutionBlocked, ExecutionController, instant
 
 @pytest.fixture(autouse=True)
 def live_policy(rig):
-    # The live configuration: two bounded recovery passes per round, 30 s apart.
+    # Two bounded recovery passes per round, 30 s apart.
     bot,c,b,m,clock,cfg,_=rig
     additions=dict(max_daily_loss_pct='0.05',managed_recovery={'delay_seconds':30,'max_attempts_per_cycle':2},
                    quote_timeout_seconds=5,opportunity_scan_seconds=20,max_quote_age_seconds=60,managed_quote_age_seconds=60)
